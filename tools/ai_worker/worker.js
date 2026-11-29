@@ -3071,20 +3071,21 @@ async function generatePodcastAudioWithGemini(env, articleId, title, content, vo
 }
 
 /**
- * Cloudflare Workers AI Whisper (`@cf/openai/whisper`) ile ses dosyasından
- * her cümlenin gerçek milisaniye başlangıç/bitişini hizalar.
+ * Cloudflare Workers AI Whisper ile ses dosyasından her cümlenin gerçek
+ * milisaniye başlangıç/bitişini hizalar (hem harici MP3/M4A hem WAV destekli).
  */
-async function alignAudioSegmentsWithWhisper(env, wavBytes, content, totalDurationMs) {
-  if (!env || !env.AI || !content) return [];
+async function alignAudioSegmentsWithWhisper(env, audioBytes, content, totalDurationMs) {
+  if (!env || !env.AI || !content || !audioBytes || audioBytes.length < 512) return [];
   try {
     const paragraphs = String(content)
-      .split(/\n\s*\n/)
+      .replace(/\r\n/g, "\n")
+      .split(/\n\s*\n+/)
       .map((p) => p.trim())
       .filter(Boolean);
     const sentences = [];
     paragraphs.forEach((pText, pIdx) => {
       const parts = pText
-        .split(/(?<=[.!?])\s+/)
+        .split(/(?<!\b(?:Mr|Mrs|Ms|Dr|Prof|Sr|Jr|St|vs|etc|e\.g|i\.e|U\.S|U\.K)\.)(?<=[.!?]["'”’)]*)\s+/)
         .map((s) => s.trim())
         .filter(Boolean);
       parts.forEach((text, sIdx) => {
@@ -3093,10 +3094,27 @@ async function alignAudioSegmentsWithWhisper(env, wavBytes, content, totalDurati
     });
     if (sentences.length === 0) return [];
 
-    // Whisper girişi: 8-bit dizi olarak WAV baytları (küçük/orta makaleler için doğrudan çalışır).
-    const whisperRes = await env.AI.run("@cf/openai/whisper", {
-      audio: [...wavBytes],
-    });
+    let whisperRes = null;
+    try {
+      whisperRes = await env.AI.run("@cf/openai/whisper-large-v3-turbo", {
+        audio: bytesToBase64(audioBytes),
+      });
+    } catch (_) {
+      whisperRes = null;
+    }
+
+    const hasTurboData =
+      whisperRes &&
+      ((Array.isArray(whisperRes.words) && whisperRes.words.length > 0) ||
+        (Array.isArray(whisperRes.segments) && whisperRes.segments.length > 0));
+
+    if (!hasTurboData && audioBytes.length <= 2 * 1024 * 1024) {
+      try {
+        whisperRes = await env.AI.run("@cf/openai/whisper", {
+          audio: [...audioBytes],
+        });
+      } catch (_) {}
+    }
 
     const words = Array.isArray(whisperRes?.words) ? whisperRes.words : [];
     const vttSegments = Array.isArray(whisperRes?.segments) ? whisperRes.segments : [];
@@ -3107,24 +3125,64 @@ async function alignAudioSegmentsWithWhisper(env, wavBytes, content, totalDurati
 
     if (words.length > 0) {
       let cursor = 0;
+      const firstSentTokens = sentences[0].text.split(/\s+/).map(norm).filter(Boolean);
+      if (firstSentTokens.length >= 2) {
+        const anchorA = firstSentTokens[0];
+        const anchorB = firstSentTokens[1];
+        const introScanLimit = Math.min(words.length - 1, 25);
+        for (let k = 0; k < introScanLimit; k++) {
+          if (norm(words[k]?.word) === anchorA && norm(words[k + 1]?.word) === anchorB) {
+            cursor = k;
+            break;
+          }
+        }
+      }
+
       for (const sent of sentences) {
         const tokens = sent.text.split(/\s+/).map(norm).filter(Boolean);
         if (tokens.length === 0) continue;
         const firstTok = tokens[0];
+        const secondTok = tokens.length > 1 ? tokens[1] : null;
+        const lastTok = tokens[tokens.length - 1];
+
         let startIdx = cursor;
-        const searchEnd = Math.min(words.length, cursor + 14);
-        for (let k = cursor; k < searchEnd; k++) {
-          if (norm(words[k]?.word) === firstTok) {
-            startIdx = k;
+        const searchEnd = Math.min(words.length, cursor + 35);
+        let foundStart = false;
+        if (secondTok) {
+          for (let k = cursor; k < searchEnd - 1; k++) {
+            if (norm(words[k]?.word) === firstTok && norm(words[k + 1]?.word) === secondTok) {
+              startIdx = k;
+              foundStart = true;
+              break;
+            }
+          }
+        }
+        if (!foundStart) {
+          for (let k = cursor; k < searchEnd; k++) {
+            if (norm(words[k]?.word) === firstTok) {
+              startIdx = k;
+              break;
+            }
+          }
+        }
+
+        const approxEnd = Math.min(words.length - 1, startIdx + Math.max(0, tokens.length - 1));
+        let endIdx = approxEnd;
+        const endSearchMin = Math.max(startIdx, approxEnd - 4);
+        const endSearchMax = Math.min(words.length - 1, approxEnd + 6);
+        for (let k = endSearchMin; k <= endSearchMax; k++) {
+          if (norm(words[k]?.word) === lastTok) {
+            endIdx = k;
             break;
           }
         }
-        const endIdx = Math.min(words.length - 1, startIdx + Math.max(1, tokens.length - 1));
-        const startMs = Math.max(0, Math.round((Number(words[startIdx]?.start) || 0) * 1000));
-        const endMs = Math.max(
-          startMs + 250,
-          Math.round((Number(words[endIdx]?.end) || Number(words[startIdx]?.end) || 0) * 1000)
-        );
+
+        const prevEnd = aligned.length > 0 ? aligned[aligned.length - 1].end_ms : 0;
+        const rawStartMs = Math.max(0, Math.round((Number(words[startIdx]?.start) || 0) * 1000));
+        const startMs = Math.max(prevEnd, rawStartMs);
+        const rawEndMs = Math.round((Number(words[endIdx]?.end) || Number(words[startIdx]?.end) || 0) * 1000);
+        const endMs = Math.max(startMs + 250, rawEndMs);
+
         aligned.push({ p: sent.p, s: sent.s, start_ms: startMs, end_ms: endMs });
         cursor = Math.min(words.length - 1, endIdx + 1);
       }
@@ -3135,7 +3193,7 @@ async function alignAudioSegmentsWithWhisper(env, wavBytes, content, totalDurati
     if (vttSegments.length > 0) {
       const segStartMs = Math.round((Number(vttSegments[0]?.start) || 0) * 1000);
       const segEndMs = Math.max(
-        totalDurationMs,
+        totalDurationMs || 0,
         Math.round((Number(vttSegments[vttSegments.length - 1]?.end) || 0) * 1000)
       );
       const span = Math.max(1000, segEndMs - segStartMs);
@@ -3154,6 +3212,39 @@ async function alignAudioSegmentsWithWhisper(env, wavBytes, content, totalDurati
   } catch (_) {
     return [];
   }
+}
+
+async function fetchAudioBytesFromUrl(rawUrl) {
+  const trimmed = String(rawUrl || "").trim();
+  if (!trimmed) return null;
+  const candidates = [];
+  if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
+    candidates.push(trimmed);
+  } else {
+    const cleanRel = trimmed.replace(/^\/+/, "");
+    candidates.push(`https://line-reader.pages.dev/${cleanRel}`);
+  }
+  const pagesPrefix = "https://line-reader.pages.dev/";
+  if (candidates[0].startsWith(pagesPrefix)) {
+    const relPath = candidates[0].slice(pagesPrefix.length);
+    const rawBase = `https://raw.githubusercontent.com/${GITHUB_REPO_OWNER}/${GITHUB_REPO_NAME}/main`;
+    if (!relPath.startsWith("content/")) {
+      candidates.push(`${rawBase}/content/${relPath}`);
+    }
+    candidates.push(`${rawBase}/${relPath}`);
+  }
+
+  for (const url of candidates) {
+    try {
+      const res = await fetch(url, { headers: { "User-Agent": "LineReader-Worker" } });
+      if (!res.ok) continue;
+      const ct = String(res.headers.get("content-type") || "").toLowerCase();
+      if (ct.includes("text/html") || ct.includes("application/json")) continue;
+      const buf = new Uint8Array(await res.arrayBuffer());
+      if (buf.length >= 1024) return buf;
+    } catch (_) {}
+  }
+  return null;
 }
 
 async function upsertGitHubFile(githubToken, repoPath, contentBase64, commitMessage) {
@@ -3405,17 +3496,75 @@ async function handleAdminRequest(request, env, path, method) {
   if (path === "/admin/align-audio" && method === "POST") {
     const body = await safeReadJson(request);
     const audioB64 = String(body?.audio_base64 || "").trim();
+    const audioUrl = String(body?.audio_url || "").trim();
     const content = String(body?.content || "").trim();
     const durationMs = Number(body?.duration_ms || 0);
-    if (!audioB64 || !content) {
-      return jsonResponse({ ok: false, message: "audio_base64 ve content gerekli." }, 400);
+    if ((!audioB64 && !audioUrl) || !content) {
+      return jsonResponse({ ok: false, message: "audio_base64 (veya audio_url) ve content gerekli." }, 400);
     }
     try {
-      const wavBytes = base64ToBytes(audioB64);
-      const segments = await alignAudioSegmentsWithWhisper(env, wavBytes, content, durationMs);
+      const audioBytes = audioB64 ? base64ToBytes(audioB64) : await fetchAudioBytesFromUrl(audioUrl);
+      if (!audioBytes) {
+        return jsonResponse({ ok: false, message: "Ses dosyası sunucudan indirilemedi." }, 404);
+      }
+      const segments = await alignAudioSegmentsWithWhisper(env, audioBytes, content, durationMs);
       return jsonResponse({ ok: true, audio_segments: segments, count: segments.length });
     } catch (err) {
       return jsonResponse({ ok: false, message: String(err?.message || err) }, 502);
+    }
+  }
+
+  // Mevcut makalelerdeki eksik/harici audio_segments kayıtlarını sunucudan otomatik senkronize et
+  if (path === "/admin/sync-audio-segments" && method === "POST") {
+    const body = await safeReadJson(request);
+    const targetIds = Array.isArray(body?.ids) ? new Set(body.ids.map((x) => String(x).trim())) : null;
+    const forceAll = body?.force === true;
+    try {
+      const list = await loadArticlesList(env);
+      const updated = [];
+      const failed = [];
+      for (const art of list) {
+        const id = String(art?.id || "").trim();
+        const audioUrl = String(art?.audio_url || "").trim();
+        const content = String(art?.content || "").trim();
+        if (!id || !audioUrl || !content) continue;
+        if (targetIds && !targetIds.has(id)) continue;
+        const hasSegs = Array.isArray(art.audio_segments) && art.audio_segments.length > 0;
+        if (!forceAll && hasSegs) continue;
+
+        const audioBytes = await fetchAudioBytesFromUrl(audioUrl);
+        if (!audioBytes) {
+          failed.push({ id, reason: "audio_fetch_failed" });
+          continue;
+        }
+        const segs = await alignAudioSegmentsWithWhisper(
+          env,
+          audioBytes,
+          content,
+          Number(art.audio_duration_sec || 0) * 1000
+        );
+        if (segs.length > 0) {
+          art.audio_segments = segs;
+          updated.push({ id, title: art.title || id, segments_count: segs.length });
+        } else {
+          failed.push({ id, reason: "whisper_empty" });
+        }
+      }
+      if (updated.length > 0) {
+        await saveArticlesList(env, list, `Sync Whisper audio_segments for ${updated.length} article(s)`);
+      }
+      return jsonResponse({
+        ok: true,
+        updated_count: updated.length,
+        updated,
+        failed,
+        message:
+          updated.length > 0
+            ? `${updated.length} makalenin sesi Whisper ile senkronize edildi.`
+            : "Senkronize edilecek eksik sesli makale bulunamadı.",
+      });
+    } catch (err) {
+      return jsonResponse({ ok: false, message: String(err?.message || err) }, 500);
     }
   }
 

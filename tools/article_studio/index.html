@@ -2257,6 +2257,7 @@
                   📁 Dosyadan
                 </button>
                 <input type="file" id="uploadImageFileInput" accept="image/*" style="display:none;" />
+                ${article.audio_url ? `<button type="button" class="btn btn-sm" id="syncAudioBtn" style="background:rgba(59,130,246,0.16);border-color:rgba(59,130,246,0.45);color:#93c5fd;font-weight:700;" title="Mevcut sesi Whisper AI ile cümlelere tam hizalar">🔄 Sesi Senkronize Et</button>` : ""}
                 ${article.audio_url ? `<button type="button" class="btn btn-danger-ghost btn-sm" id="removeAudioBtn">Sesi Kaldır</button>` : ""}
                 ${article.image_url ? `<button type="button" class="btn btn-danger-ghost btn-sm" id="removeImageBtn">Fotoğrafı Kaldır</button>` : ""}
                 <span class="wm-stats-badge" id="audioStatusBadge" style="${article.audio_url ? "" : "background:rgba(148,163,184,0.14);color:var(--text-muted);border-color:var(--border);"}">
@@ -2731,6 +2732,43 @@
           if (!file) return;
           await uploadCoverImageBlob(article, file, uploadImageBtn);
           uploadImageFileInput.value = "";
+        });
+      }
+
+      const syncAudioBtn = document.getElementById("syncAudioBtn");
+      if (syncAudioBtn) {
+        syncAudioBtn.addEventListener("click", async () => {
+          if (!article.audio_url || !(article.content || "").trim()) {
+            showToast("Senkronize etmek için makale içeriği ve ses gerekli.", "error");
+            return;
+          }
+          const prevText = syncAudioBtn.textContent;
+          syncAudioBtn.disabled = true;
+          syncAudioBtn.textContent = "⏳ Senkronize ediliyor...";
+          try {
+            const res = await fetch("/api/ai/align-audio", {
+              method: "POST",
+              headers: { "Content-Type": "application/json; charset=utf-8" },
+              body: JSON.stringify({
+                id: article.id,
+                audio_url: article.audio_url,
+                content: article.content
+              })
+            });
+            const data = await res.json();
+            if (!res.ok || !data.ok || !Array.isArray(data.audio_segments)) {
+              throw new Error((data && data.message) || "Senkronizasyon başarısız.");
+            }
+            article.audio_segments = data.audio_segments;
+            state.dirty = true;
+            renderAll();
+            showToast(`🔄 Whisper ile ${article.audio_segments.length} cümle senkronize edildi. Yayınlamak için 'Kaydet ve Yayınla'ya basın.`, "success");
+          } catch (err) {
+            showToast(err.message || "Ses senkronizasyon hatası.", "error");
+          } finally {
+            syncAudioBtn.disabled = false;
+            syncAudioBtn.textContent = prevText;
+          }
         });
       }
 

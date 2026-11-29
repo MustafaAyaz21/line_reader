@@ -54,13 +54,17 @@ def split_chunks(content, max_chars=190):
 
         cur_sents = []
         cur_len = 0
+        local_s_offset = 0
         for s_idx, s in enumerate(sents):
             if cur_sents and (cur_len + len(s) + 1 > max_chars):
                 chunks.append({
+                    "p": p_idx,
+                    "s_offset": local_s_offset,
                     "text": " ".join(cur_sents),
                     "sentences": list(cur_sents),
                     "pause_ms": 340,
                 })
+                local_s_offset += len(cur_sents)
                 cur_sents = [s]
                 cur_len = len(s)
             else:
@@ -70,6 +74,8 @@ def split_chunks(content, max_chars=190):
         if cur_sents:
             is_last_para = (p_idx == len(raw_paragraphs) - 1)
             chunks.append({
+                "p": p_idx,
+                "s_offset": local_s_offset,
                 "text": " ".join(cur_sents),
                 "sentences": list(cur_sents),
                 "pause_ms": 220 if is_last_para else 580,
@@ -253,6 +259,8 @@ def main():
             share = int(round((chunk_duration_ms * max(1, len(s_text))) / s_total_chars))
             end_ms = (cursor_ms + chunk_duration_ms) if is_last else (local_cursor + share)
             segments.append({
+                "p": int(chunk["p"]),
+                "s": int(chunk["s_offset"] + s_i),
                 "text": s_text,
                 "start_ms": local_cursor,
                 "end_ms": max(local_cursor + 250, end_ms),

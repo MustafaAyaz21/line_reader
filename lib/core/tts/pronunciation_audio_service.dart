@@ -10,33 +10,42 @@ import 'word_audio_cache_service.dart';
 
 class PronunciationAudioResult {
   const PronunciationAudioResult({
-    required this.bytes,
+    this.bytes,
+    this.filePath,
     this.mimeType = 'audio/mpeg',
   });
 
-  final Uint8List bytes;
+  final Uint8List? bytes;
+  final String? filePath;
   final String mimeType;
+
+  bool get hasPlayableData =>
+      (filePath != null && filePath!.isNotEmpty) ||
+      (bytes != null && bytes!.isNotEmpty);
 }
 
 /// Yapay zekâ kullanmadan açık kaynak gerçek insan telaffuzlarını (US / UK)
-/// çeken ve 12 MB üst limitli LRU önbellekte saklayan ses servisi.
+/// çeken ve 12 MB üst limitli ortak LRU önbellekte saklayan ses servisi.
 ///
 /// Öncelik sırası:
-/// 1) Cihazdaki RAM + 12 MB limitli kalıcı disk önbelleği (0 ms, %100 offline).
-/// 2) Cloudflare uç noktası (`/tts?word=...&accent=us|uk`) — aktif olduğunda
-///    tüm sesler doğrudan Cloudflare üzerinden servis edilir.
-/// 3) Ücretsiz açık kaynak sözlük (`dictionaryapi.dev`) gerçek insan US/UK
-///    MP3 kayıtları (Cloudflare `/tts` henüz aktif değilse veya kelime yoksa).
+/// 1) Cihazdaki ortak RAM + 12 MB limitli kalıcı disk önbelleği (0 ms, %100 offline).
+/// 2) İsteğe bağlı Cloudflare `/tts` uç noktası (aktif edildiğinde).
+/// 3) Ücretsiz açık kaynak sözlük (`dictionaryapi.dev`) gerçek insan US/UK MP3 kayıtları.
 class PronunciationAudioService {
   PronunciationAudioService({
     http.Client? httpClient,
     WordAudioCacheService? cacheService,
     List<String>? cloudflareTtsEndpoints,
+    bool enableCloudflareTts = false,
   })  : _httpClient = httpClient ?? http.Client(),
         _ownsClient = httpClient == null,
-        _cacheService = cacheService ?? WordAudioCacheService(),
+        _cacheService = cacheService ?? WordAudioCacheService.shared,
+        _enableCloudflareTts = enableCloudflareTts,
         _cloudflareTtsEndpoints =
             cloudflareTtsEndpoints ?? _defaultCloudflareTtsEndpoints();
+
+  /// Tüm ekranların aynı RAM önbelleği ve eşzamanlı istek havuzunu paylaşması için ortak örnek.
+  static final PronunciationAudioService shared = PronunciationAudioService();
 
   static const Duration _requestTimeout = Duration(seconds: 5);
   static const int _minValidAudioBytes = 256;
@@ -46,14 +55,12 @@ class PronunciationAudioService {
   final http.Client _httpClient;
   final bool _ownsClient;
   final WordAudioCacheService _cacheService;
+  final bool _enableCloudflareTts;
   final List<String> _cloudflareTtsEndpoints;
 
   final Map<String, Future<PronunciationAudioResult?>> _inFlight =
       <String, Future<PronunciationAudioResult?>>{};
   final Set<String> _missingKeys = <String>{};
-
-  /// Cloudflare `/tts` uç noktası 404/405/501 döndürürse aynı oturumda tekrar
-  /// beklememek için pasif işaretlenir; uç nokta yayına alındığında otomatik çalışır.
   final Set<String> _disabledCloudflareEndpoints = <String>{};
 
   static List<String> _defaultCloudflareTtsEndpoints() {
@@ -84,7 +91,6 @@ class PronunciationAudioService {
     if (cleaned.isEmpty || cleaned.length > 40) return null;
     if (cleaned.contains('\n') || cleaned.contains('\r')) return null;
 
-    // En fazla 2 kelimelik ifadeler için ses dosyası ara; uzun cümleler TTS'e gider.
     final words = cleaned.split(' ');
     if (words.length > 2) return null;
     if (!RegExp(r"^[a-z][a-z'\-\s]*$").hasMatch(cleaned)) return null;
@@ -98,15 +104,18 @@ class PronunciationAudioService {
   }) {
     final normalized = normalizeWordForAudio(word);
     if (normalized == null) return null;
-    final bytes = _cacheService.getFromMemorySync(
+    final cached = _cacheService.getFromMemorySync(
       word: normalized,
       accentCode: accent.storageValue,
     );
-    if (bytes == null || bytes.isEmpty) return null;
-    return PronunciationAudioResult(bytes: bytes);
+    if (cached == null || !cached.hasPlayableData) return null;
+    return PronunciationAudioResult(
+      bytes: cached.bytes,
+      filePath: cached.filePath,
+    );
   }
 
-  /// Verilen kelime + aksan için önce 12 MB LRU önbelleğe, yoksa Cloudflare ve
+  /// Verilen kelime + aksan için önce 12 MB ortak LRU önbelleğe, yoksa
   /// ücretsiz açık kaynak insan telaffuz kayıtlarına bakar.
   Future<PronunciationAudioResult?> fetchWordAudio({
     required String word,
@@ -120,13 +129,16 @@ class PronunciationAudioService {
       accentCode: accent.storageValue,
     );
 
-    // 1) RAM veya 12 MB limitli kalıcı disk önbelleği.
+    // 1) Ortak RAM veya 12 MB limitli kalıcı disk önbelleği.
     final cached = await _cacheService.get(
       word: normalized,
       accentCode: accent.storageValue,
     );
-    if (cached != null && cached.isNotEmpty) {
-      return PronunciationAudioResult(bytes: cached);
+    if (cached != null && cached.hasPlayableData) {
+      return PronunciationAudioResult(
+        bytes: cached.bytes,
+        filePath: cached.filePath,
+      );
     }
 
     if (_missingKeys.contains(key)) {
@@ -156,18 +168,24 @@ class PronunciationAudioService {
     required IpaAccent accent,
     required String cacheKey,
   }) async {
-    // 2) Cloudflare Worker / R2 / Edge Cache uç noktası.
-    final cfAudio = await _fetchFromCloudflare(
-      word: normalizedWord,
-      accent: accent,
-    );
-    if (cfAudio != null) {
-      await _cacheService.put(
+    // 2) Cloudflare Worker / R2 uç noktası (yalnızca aktifse dener).
+    if (_enableCloudflareTts) {
+      final cfAudio = await _fetchFromCloudflare(
         word: normalizedWord,
-        accentCode: accent.storageValue,
-        bytes: cfAudio.bytes,
+        accent: accent,
       );
-      return cfAudio;
+      if (cfAudio != null && cfAudio.bytes != null) {
+        final stored = await _cacheService.put(
+          word: normalizedWord,
+          accentCode: accent.storageValue,
+          bytes: cfAudio.bytes!,
+        );
+        return PronunciationAudioResult(
+          bytes: stored.bytes ?? cfAudio.bytes,
+          filePath: stored.filePath,
+          mimeType: cfAudio.mimeType,
+        );
+      }
     }
 
     // 3) Ücretsiz açık kaynak gerçek insan telaffuzu (dictionaryapi.dev).
@@ -175,13 +193,17 @@ class PronunciationAudioService {
       word: normalizedWord,
       accent: accent,
     );
-    if (dictAudio != null) {
-      await _cacheService.put(
+    if (dictAudio != null && dictAudio.bytes != null) {
+      final stored = await _cacheService.put(
         word: normalizedWord,
         accentCode: accent.storageValue,
-        bytes: dictAudio.bytes,
+        bytes: dictAudio.bytes!,
       );
-      return dictAudio;
+      return PronunciationAudioResult(
+        bytes: stored.bytes ?? dictAudio.bytes,
+        filePath: stored.filePath,
+        mimeType: dictAudio.mimeType,
+      );
     }
 
     _rememberMissing(cacheKey);
@@ -212,16 +234,19 @@ class PronunciationAudioService {
             )
             .timeout(_requestTimeout);
 
-        if (response.statusCode == 404 ||
+        if (response.statusCode == 401 ||
+            response.statusCode == 403 ||
             response.statusCode == 405 ||
             response.statusCode == 501) {
-          // Uç nokta henüz tanımlı değilse veya kelime yoksa gereksiz tekrar etme:
-          // Yalnızca HTML/JSON "route not found" ise endpoint'i oturumluk kapat.
+          _disabledCloudflareEndpoints.add(baseUrl);
+          continue;
+        }
+
+        if (response.statusCode == 404) {
           final contentType =
               (response.headers['content-type'] ?? '').toLowerCase();
           final bodyLower = response.body.toLowerCase();
-          if (response.statusCode != 404 ||
-              bodyLower.contains('not found') ||
+          if (bodyLower.contains('not found') ||
               contentType.contains('text/html') ||
               contentType.contains('text/plain')) {
             _disabledCloudflareEndpoints.add(baseUrl);
@@ -436,7 +461,6 @@ class PronunciationAudioService {
         contentType.contains('octet-stream')) {
       return true;
     }
-    // MP3 (ID3 veya frame sync 0xFF 0xFB/0xF3/0xF2) / WAV (RIFF) / OGG (OggS)
     if (bytes.lengthInBytes >= 4) {
       final b0 = bytes[0];
       final b1 = bytes[1];

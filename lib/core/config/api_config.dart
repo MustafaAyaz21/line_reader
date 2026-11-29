@@ -23,9 +23,9 @@ abstract final class ApiConfig {
     defaultValue: 'https://linereader-ai.xreasayaz21.workers.dev',
   );
 
-  /// Mobil operatörlerin kesmesi durumunda otomatik devreye giren birincil Cloudflare apex yedeği.
+  /// Mobil operatörlerin kesmesi durumunda otomatik devreye giren birincil Cloudflare Pages yedeği.
   static const String browserAiFallbackEndpoint =
-      'https://getlinereader.com/api';
+      'https://line-reader.pages.dev/api';
 
   /// İkincil Netlify proxy yedeği.
   static const String browserAiSecondaryFallbackEndpoint =
@@ -63,7 +63,7 @@ abstract final class ApiConfig {
     if (kIsWeb) {
       return const <String>[
         'https://linereader-ai.xreasayaz21.workers.dev/dict',
-        'https://getlinereader.com/api/dict',
+        'https://line-reader.pages.dev/api/dict',
       ];
     }
     return const <String>[
@@ -102,7 +102,7 @@ abstract final class ApiConfig {
 
   /// Birincil Worker henüz boş veya erişilemezse devreye giren Cloudflare Pages CDN yedeği.
   static const String articlesFallbackJsonUrl =
-      'https://getlinereader.com/articles.json';
+      'https://line-reader.pages.dev/articles.json';
 
   /// İkincil CDN de geçici olarak erişilemezse devreye giren GitHub raw yedeği.
   static const String articlesGithubFallbackJsonUrl =

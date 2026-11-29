@@ -6,7 +6,8 @@ import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
 import 'word_audio_cache_store_stub.dart';
-export 'word_audio_cache_store_stub.dart' show WordAudioDiskStore;
+export 'word_audio_cache_store_stub.dart'
+    show CachedWordAudio, WordAudioDiskStore;
 
 WordAudioDiskStore createWordAudioDiskStore({required int maxBytes}) {
   return _IoWordAudioDiskStore(maxBytes: maxBytes);
@@ -114,7 +115,6 @@ class _IoWordAudioDiskStore implements WordAudioDiskStore {
       _entries = loaded;
       _totalBytes = total;
 
-      // Önceki sürümden veya bozuk durumdan limit aşılmışsa hemen temizle.
       if (_totalBytes > maxBytes) {
         await _evictIfNeeded();
         await _persistIndex();
@@ -127,7 +127,7 @@ class _IoWordAudioDiskStore implements WordAudioDiskStore {
   }
 
   @override
-  Future<Uint8List?> read(String cacheKey) async {
+  Future<CachedWordAudio?> read(String cacheKey) async {
     if (!await _ensureInitialized()) return null;
     final dir = _cacheDir;
     final entries = _entries;
@@ -137,7 +137,8 @@ class _IoWordAudioDiskStore implements WordAudioDiskStore {
     if (meta == null) return null;
 
     try {
-      final file = File(p.join(dir.path, meta.fileName));
+      final filePath = p.join(dir.path, meta.fileName);
+      final file = File(filePath);
       if (!await file.exists()) {
         entries.remove(cacheKey);
         _totalBytes = (_totalBytes - meta.sizeBytes).clamp(0, maxBytes * 4);
@@ -145,8 +146,8 @@ class _IoWordAudioDiskStore implements WordAudioDiskStore {
         return null;
       }
 
-      final bytes = await file.readAsBytes();
-      if (bytes.isEmpty) {
+      final stat = await file.stat();
+      if (stat.size <= 0) {
         entries.remove(cacheKey);
         _totalBytes = (_totalBytes - meta.sizeBytes).clamp(0, maxBytes * 4);
         await _safeDeleteFile(file);
@@ -155,9 +156,8 @@ class _IoWordAudioDiskStore implements WordAudioDiskStore {
       }
 
       meta.lastAccessedMs = DateTime.now().millisecondsSinceEpoch;
-      // İndeksi her okumada diske yazmak yerine sessizce güncelle.
       _persistIndex();
-      return bytes;
+      return CachedWordAudio(filePath: filePath);
     } catch (error) {
       debugPrint('[WordAudioCache] Okuma hatasi ($cacheKey): $error');
       return null;
@@ -165,13 +165,13 @@ class _IoWordAudioDiskStore implements WordAudioDiskStore {
   }
 
   @override
-  Future<void> write(String cacheKey, Uint8List bytes) async {
-    if (bytes.isEmpty || bytes.lengthInBytes > maxBytes) return;
-    if (!await _ensureInitialized()) return;
+  Future<String?> write(String cacheKey, Uint8List bytes) async {
+    if (bytes.isEmpty || bytes.lengthInBytes > maxBytes) return null;
+    if (!await _ensureInitialized()) return null;
 
     final dir = _cacheDir;
     final entries = _entries;
-    if (dir == null || entries == null) return;
+    if (dir == null || entries == null) return null;
 
     try {
       final existing = entries.remove(cacheKey);
@@ -181,7 +181,8 @@ class _IoWordAudioDiskStore implements WordAudioDiskStore {
       }
 
       final fileName = _buildSafeFileName(cacheKey);
-      final file = File(p.join(dir.path, fileName));
+      final filePath = p.join(dir.path, fileName);
+      final file = File(filePath);
       await file.writeAsBytes(bytes, flush: true);
 
       final size = bytes.lengthInBytes;
@@ -194,8 +195,10 @@ class _IoWordAudioDiskStore implements WordAudioDiskStore {
 
       await _evictIfNeeded();
       await _persistIndex();
+      return filePath;
     } catch (error) {
       debugPrint('[WordAudioCache] Yazma hatasi ($cacheKey): $error');
+      return null;
     }
   }
 

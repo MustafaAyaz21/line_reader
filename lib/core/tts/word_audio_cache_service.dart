@@ -2,17 +2,19 @@ import 'dart:collection';
 
 import 'package:flutter/foundation.dart';
 
-import 'word_audio_cache_store_stub.dart' show WordAudioDiskStore;
+import 'word_audio_cache_store_stub.dart'
+    show CachedWordAudio, WordAudioDiskStore;
 import 'word_audio_cache_store_stub.dart'
     if (dart.library.io) 'word_audio_cache_store_io.dart' as store_factory;
+
+export 'word_audio_cache_store_stub.dart' show CachedWordAudio;
 
 /// Kelime telaffuz MP3 dosyalarını cihazda en fazla [maxDiskBytes] (varsayılan
 /// 12 MB) yer kaplayacak şekilde saklayan iki katmanlı (RAM + Disk) LRU
 /// önbellek servisi.
 ///
-/// Limit dolduğunda en eski dinlenen kayıtlar otomatik olarak silinir; böylece
-/// uygulama telefonda asla gereksiz yer kaplamaz ve tekrar dinlenen kelimeler
-/// çevrimdışı / anında çalar.
+/// Uygulama genelinde [shared] örneği üzerinden tüm ekranlar (Kelime Defteri,
+/// Kelime Kartları, Quiz, Eşleştirme, Makale, Tarayıcı) aynı önbelleği paylaşır.
 class WordAudioCacheService {
   WordAudioCacheService({
     this.maxDiskBytes = defaultMaxDiskBytes,
@@ -20,6 +22,9 @@ class WordAudioCacheService {
     WordAudioDiskStore? diskStore,
   }) : _diskStore = diskStore ??
             store_factory.createWordAudioDiskStore(maxBytes: maxDiskBytes);
+
+  /// Tüm ekranlar arasında paylaşılan tek ortak ses önbelleği.
+  static final WordAudioCacheService shared = WordAudioCacheService();
 
   /// Cihaz diskindeki üst sınır: 12 MB (~2.000–3.000 kelime telaffuzu).
   static const int defaultMaxDiskBytes = 12 * 1024 * 1024;
@@ -32,8 +37,8 @@ class WordAudioCacheService {
   final int maxMemoryBytes;
   final WordAudioDiskStore _diskStore;
 
-  final LinkedHashMap<String, Uint8List> _memoryCache =
-      LinkedHashMap<String, Uint8List>();
+  final LinkedHashMap<String, CachedWordAudio> _memoryCache =
+      LinkedHashMap<String, CachedWordAudio>();
   int _memoryBytes = 0;
 
   static String buildKey({
@@ -46,48 +51,56 @@ class WordAudioCacheService {
   }
 
   /// Yalnızca RAM'de varsa anında (senkron) döner.
-  Uint8List? getFromMemorySync({
+  CachedWordAudio? getFromMemorySync({
     required String word,
     required String accentCode,
   }) {
     final key = buildKey(word: word, accentCode: accentCode);
     final hit = _memoryCache.remove(key);
-    if (hit == null) return null;
-    // LRU: son kullanılanı sona taşı.
+    if (hit == null || !hit.hasPlayableData) return null;
     _memoryCache[key] = hit;
     return hit;
   }
 
-  /// Önce RAM'e, yoksa cihaz disk önbelleğine bakar.
-  Future<Uint8List?> get({
+  /// Önce RAM'e, yoksa 12 MB limitli cihaz disk önbelleğine bakar.
+  Future<CachedWordAudio?> get({
     required String word,
     required String accentCode,
   }) async {
     final key = buildKey(word: word, accentCode: accentCode);
     final memHit = _memoryCache.remove(key);
-    if (memHit != null) {
+    if (memHit != null && memHit.hasPlayableData) {
       _memoryCache[key] = memHit;
       return memHit;
     }
 
     final diskHit = await _diskStore.read(key);
-    if (diskHit != null && diskHit.isNotEmpty) {
+    if (diskHit != null && diskHit.hasPlayableData) {
       _putMemory(key, diskHit);
       return diskHit;
     }
     return null;
   }
 
-  /// Ses baytlarını hem RAM'e hem de 12 MB limitli disk önbelleğine yazar.
-  Future<void> put({
+  /// Ses baytlarını 12 MB limitli disk önbelleğine ve RAM'e yazar, kayıtlı
+  /// dosya yolunu içeren [CachedWordAudio] nesnesini döner.
+  Future<CachedWordAudio> put({
     required String word,
     required String accentCode,
     required Uint8List bytes,
   }) async {
-    if (bytes.isEmpty) return;
     final key = buildKey(word: word, accentCode: accentCode);
-    _putMemory(key, bytes);
-    await _diskStore.write(key, bytes);
+    if (bytes.isEmpty) {
+      return const CachedWordAudio();
+    }
+
+    final filePath = await _diskStore.write(key, bytes);
+    final entry = CachedWordAudio(
+      bytes: kIsWeb || filePath == null ? bytes : null,
+      filePath: filePath,
+    );
+    _putMemory(key, entry);
+    return CachedWordAudio(bytes: bytes, filePath: filePath);
   }
 
   Future<void> clear() async {
@@ -96,22 +109,27 @@ class WordAudioCacheService {
     await _diskStore.clear();
   }
 
-  void _putMemory(String key, Uint8List bytes) {
-    if (bytes.lengthInBytes > maxMemoryBytes) return;
+  int _entrySize(CachedWordAudio entry) {
+    return entry.bytes?.lengthInBytes ?? 128;
+  }
+
+  void _putMemory(String key, CachedWordAudio entry) {
+    final size = _entrySize(entry);
+    if (size > maxMemoryBytes) return;
 
     final previous = _memoryCache.remove(key);
     if (previous != null) {
-      _memoryBytes -= previous.lengthInBytes;
+      _memoryBytes -= _entrySize(previous);
     }
 
-    _memoryCache[key] = bytes;
-    _memoryBytes += bytes.lengthInBytes;
+    _memoryCache[key] = entry;
+    _memoryBytes += size;
 
     while (_memoryBytes > maxMemoryBytes && _memoryCache.isNotEmpty) {
       final oldestKey = _memoryCache.keys.first;
       final removed = _memoryCache.remove(oldestKey);
       if (removed != null) {
-        _memoryBytes -= removed.lengthInBytes;
+        _memoryBytes -= _entrySize(removed);
       }
     }
   }

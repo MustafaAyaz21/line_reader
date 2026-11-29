@@ -1079,6 +1079,15 @@ class ArticleAudioController extends ChangeNotifier {
   int _globalIndexForSegment(int segPos, ArticleAudioSegment seg) {
     if (_sentences.isEmpty) return 0;
 
+    // Eski/eksik p,s kaydedilmiş JSON güvenliği: tüm segmentler (0,0) ise sıraya göre eşle
+    final allZero = article.audioSegments.length > 1 &&
+        article.audioSegments.every(
+          (item) => item.paragraphIndex == 0 && item.sentenceIndex == 0,
+        );
+    if (allZero) {
+      return segPos.clamp(0, _sentences.length - 1);
+    }
+
     // Paragraf içindeki s. cümleyi bul (örn. p: 1, s: 0 -> 2. paragrafın 1. cümlesi)
     var localCounter = 0;
     for (var i = 0; i < _sentences.length; i++) {

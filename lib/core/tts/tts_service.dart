@@ -17,10 +17,11 @@ enum TtsSpeakingTarget {
 }
 
 /// Yapay zekâ kullanmayan, US/UK aksan destekli hibrit sesli okuma servisi:
-/// - **Kelimeler için Birincil Mod**: Önce 12 MB üst limitli cihaz önbelleğine
-///   (RAM + disk LRU) bakar; yoksa Cloudflare / ücretsiz açık kaynak gerçek
-///   insan telaffuzunu (US veya UK) çekip önbelleğe alır ve `AudioPlayer` ile
-///   çalar. Limit dolduğunda en eski kayıtlar otomatik silinir.
+/// - **Kelimeler için Birincil Mod**: Önce tüm ekranlar arasında paylaşılan
+///   12 MB üst limitli cihaz önbelleğine (RAM + disk LRU) bakar; yoksa ücretsiz
+///   açık kaynak gerçek insan telaffuzunu (US veya UK) çekip önbelleğe alır ve
+///   `AudioPlayer` üzerinden doğrudan oynatır. Limit dolduğunda en eski kayıtlar
+///   otomatik silinir.
 /// - **Cümleler ve Çevrimdışı Yedek Mod**: Platforma göre kalibre edilmiş hız
 ///   (Web'de `0.95`, mobilde `0.50`) ve cihaz/tarayıcıdaki en doğal US/UK ses
 ///   seçimi (`setVoice`) ile yerleşik `flutter_tts` motorunu kullanır.
@@ -37,7 +38,6 @@ class TtsService extends ChangeNotifier {
         _audioPlayer = audioPlayer,
         _ownsAudioPlayer = audioPlayer == null,
         _pronunciationAudioService = pronunciationAudioService,
-        _ownsPronunciationAudioService = pronunciationAudioService == null,
         _accentProvider = accentProvider;
 
   static const double _mobileSpeechRate = 0.50;
@@ -47,9 +47,7 @@ class TtsService extends ChangeNotifier {
 
   final FlutterTts _tts;
   final IpaAccent Function()? _accentProvider;
-
-  PronunciationAudioService? _pronunciationAudioService;
-  bool _ownsPronunciationAudioService;
+  final PronunciationAudioService? _pronunciationAudioService;
 
   AudioPlayer? _audioPlayer;
   bool _ownsAudioPlayer;
@@ -61,6 +59,7 @@ class TtsService extends ChangeNotifier {
   bool _isDisposed = false;
   bool _isLoadingAudio = false;
   int _requestGeneration = 0;
+  int _activePlayerGeneration = 0;
   TtsSpeakingTarget _speakingTarget = TtsSpeakingTarget.none;
   String? _speakingText;
   String? _errorMessage;
@@ -88,12 +87,7 @@ class TtsService extends ChangeNotifier {
   }
 
   PronunciationAudioService _resolvePronunciationAudioService() {
-    final existing = _pronunciationAudioService;
-    if (existing != null) return existing;
-    final created = PronunciationAudioService();
-    _pronunciationAudioService = created;
-    _ownsPronunciationAudioService = true;
-    return created;
+    return _pronunciationAudioService ?? PronunciationAudioService.shared;
   }
 
   AudioPlayer _resolveAudioPlayer() {
@@ -111,6 +105,7 @@ class TtsService extends ChangeNotifier {
     _playerCompleteSubscription?.cancel();
     _playerCompleteSubscription = player.onPlayerComplete.listen((_) {
       if (_isDisposed) return;
+      if (_activePlayerGeneration != _requestGeneration) return;
       _isLoadingAudio = false;
       _speakingTarget = TtsSpeakingTarget.none;
       _speakingText = null;
@@ -239,9 +234,7 @@ class TtsService extends ChangeNotifier {
           return;
         }
       }
-    } catch (_) {
-      // Varsayılan sistem motoru ile devam et.
-    }
+    } catch (_) {}
   }
 
   Future<void> _applyLanguageForAccent(IpaAccent accent) async {
@@ -328,7 +321,6 @@ class TtsService extends ChangeNotifier {
       score += 20;
     }
 
-    // Yüksek kaliteli / doğal ses tercihleri (Web, Android, iOS, macOS, Windows)
     if (lowerName.contains('natural') || lowerName.contains('neural')) {
       score += 80;
     }
@@ -351,7 +343,6 @@ class TtsService extends ChangeNotifier {
       score += 35;
     }
 
-    // Doğal bilinen profil isimleri
     if (accent == IpaAccent.us) {
       if (lowerName.contains('aria') ||
           lowerName.contains('jenny') ||
@@ -374,7 +365,6 @@ class TtsService extends ChangeNotifier {
       }
     }
 
-    // Aşırı robotik / eski sentezleyicileri cezalandır
     if (lowerName.contains('espeak') ||
         lowerName.contains('pico') ||
         lowerName.contains('compact') ||
@@ -395,8 +385,8 @@ class TtsService extends ChangeNotifier {
     return score;
   }
 
-  /// Verilen metni sesli okur; aynı hedef zaten okunuyorsa/hazırlanıyorsa durdurur.
-  /// Kelimelerde önce 12 MB limitli çevrimdışı önbellek + Cloudflare/açık kaynak
+  /// Verilen metni sesli okur; aynı hedef zaten okunuyorsa durdurur.
+  /// Kelimelerde önce ortak 12 MB limitli çevrimdışı önbellek + açık kaynak
   /// gerçek insan US/UK MP3 kaydını kullanır; bulunamazsa veya cümle ise
   /// iyileştirilmiş `flutter_tts` motoruna düşer.
   Future<String?> toggleSpeak({
@@ -409,36 +399,39 @@ class TtsService extends ChangeNotifier {
     }
 
     if (isSpeakingText(trimmed, target: target)) {
+      // Kelime hâlâ indirilirken 2. kez basılırsa indirmeyi iptal etme;
+      // mevcut indirme tamamlanınca otomatik çalsın ve önbelleğe yazılsın.
+      if (_isLoadingAudio && target == TtsSpeakingTarget.word) {
+        return null;
+      }
       await stop();
       return null;
     }
 
-    // Önceki çalan sesi veya bekleyen isteği temizle.
     await stop(notify: false);
     final int myGeneration = ++_requestGeneration;
     _errorMessage = null;
 
     final accent = _resolveAccent();
 
-    // 1) Kelime telaffuzu için önce gerçek insan MP3 (Önbellek -> Cloudflare -> Açık Kaynak)
+    // 1) Kelime telaffuzu için önce gerçek insan MP3 (Ortak Önbellek -> Açık Kaynak)
     if (target == TtsSpeakingTarget.word &&
         PronunciationAudioService.normalizeWordForAudio(trimmed) != null) {
       final audioService = _resolvePronunciationAudioService();
 
-      // RAM önbelleğinde hazırsa bekleme göstergesi açmadan anında çal.
+      // Ortak RAM önbelleğinde hazırsa bekleme göstergesi açmadan anında çal.
       final instantHit = audioService.getCachedFromMemorySync(
         word: trimmed,
         accent: accent,
       );
-      if (instantHit != null) {
+      if (instantHit != null && instantHit.hasPlayableData) {
         _speakingTarget = target;
         _speakingText = trimmed;
         _isLoadingAudio = false;
         _safeNotifyListeners();
 
-        final played = await _playAudioBytes(
-          audioBytes: instantHit.bytes,
-          mimeType: instantHit.mimeType,
+        final played = await _playAudioResult(
+          audio: instantHit,
           generation: myGeneration,
         );
         if (played) {
@@ -459,10 +452,9 @@ class TtsService extends ChangeNotifier {
           return null;
         }
 
-        if (fetched != null && fetched.bytes.isNotEmpty) {
-          final played = await _playAudioBytes(
-            audioBytes: fetched.bytes,
-            mimeType: fetched.mimeType,
+        if (fetched != null && fetched.hasPlayableData) {
+          final played = await _playAudioResult(
+            audio: fetched,
             generation: myGeneration,
           );
           if (played) {
@@ -486,9 +478,8 @@ class TtsService extends ChangeNotifier {
     );
   }
 
-  Future<bool> _playAudioBytes({
-    required Uint8List audioBytes,
-    required String mimeType,
+  Future<bool> _playAudioResult({
+    required PronunciationAudioResult audio,
     required int generation,
   }) async {
     try {
@@ -502,11 +493,32 @@ class TtsService extends ChangeNotifier {
         return true;
       }
 
+      _activePlayerGeneration = generation;
       _isLoadingAudio = false;
       _safeNotifyListeners();
 
-      await player.play(BytesSource(audioBytes, mimeType: mimeType));
-      return true;
+      // Mobilde/masaüstünde doğrudan önbellekteki dosyadan anlık oynat (sıfır geçici kopya).
+      final filePath = audio.filePath;
+      if (!kIsWeb && filePath != null && filePath.isNotEmpty) {
+        try {
+          await player.play(
+            DeviceFileSource(filePath, mimeType: audio.mimeType),
+          );
+          return true;
+        } catch (fileError) {
+          debugPrint(
+            '[TtsService] DeviceFileSource hatasi, BytesSource deneniyor: $fileError',
+          );
+        }
+      }
+
+      final bytes = audio.bytes;
+      if (bytes != null && bytes.isNotEmpty) {
+        await player.play(BytesSource(bytes, mimeType: audio.mimeType));
+        return true;
+      }
+
+      return false;
     } catch (error) {
       debugPrint(
         '[TtsService] AudioPlayer oynatma hatasi (flutter_tts yedege geciliyor): '
@@ -623,9 +635,6 @@ class TtsService extends ChangeNotifier {
     _playerCompleteSubscription?.cancel();
     if (_ownsAudioPlayer) {
       _audioPlayer?.dispose();
-    }
-    if (_ownsPronunciationAudioService) {
-      _pronunciationAudioService?.dispose();
     }
     if (_isFlutterTtsConfigured) {
       _tts.stop().catchError((_) {});

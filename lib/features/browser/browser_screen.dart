@@ -61,9 +61,16 @@ enum _BrowserViewMode {
 /// yönlendirmek için kullanılan hafif köprü.
 class BrowserBackController {
   Future<bool> Function()? _handler;
+  final ValueNotifier<bool> isWebPageActive = ValueNotifier<bool>(false);
 
   void attach(Future<bool> Function()? handler) {
     _handler = handler;
+  }
+
+  void setWebPageActive(bool active) {
+    if (isWebPageActive.value != active) {
+      isWebPageActive.value = active;
+    }
   }
 
   /// Tarayıcı içinde geri gidilecek bir sayfa/görünüm varsa `true` döner;
@@ -72,6 +79,10 @@ class BrowserBackController {
     final handler = _handler;
     if (handler == null) return false;
     return handler();
+  }
+
+  void dispose() {
+    isWebPageActive.dispose();
   }
 }
 
@@ -212,7 +223,7 @@ class _BrowserScreenState extends State<BrowserScreen> {
         );
 
     _resolveAdBlockerNotifier();
-    _resolveViewMode();
+    _resolveViewMode().addListener(_syncWebPageActive);
     _resolveSearchService();
     _resolveFavoriteSitesController();
     _resolveToolbarListenable();
@@ -254,6 +265,13 @@ class _BrowserScreenState extends State<BrowserScreen> {
     }
 
     widget.backController?.attach(_handleSystemBack);
+    _syncWebPageActive();
+  }
+
+  void _syncWebPageActive() {
+    widget.backController?.setWebPageActive(
+      _resolveViewMode().value == _BrowserViewMode.web,
+    );
   }
 
   @override
@@ -261,7 +279,9 @@ class _BrowserScreenState extends State<BrowserScreen> {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.backController != widget.backController) {
       oldWidget.backController?.attach(null);
+      oldWidget.backController?.setWebPageActive(false);
       widget.backController?.attach(_handleSystemBack);
+      _syncWebPageActive();
     }
   }
 
@@ -279,12 +299,14 @@ class _BrowserScreenState extends State<BrowserScreen> {
   void dispose() {
     _selectionPollTimer?.cancel();
     widget.backController?.attach(null);
+    widget.backController?.setWebPageActive(false);
     if (_ownsTranslationService) {
       _translationService.dispose();
     }
     _favoriteSitesController?.dispose();
     _searchService?.dispose();
     _isAdBlockerEnabled?.dispose();
+    _viewMode?.removeListener(_syncWebPageActive);
     _viewMode?.dispose();
     _addressController.dispose();
     _addressFocusNode.dispose();

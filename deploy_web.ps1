@@ -25,8 +25,8 @@ try {
     }
 
     # 2) Flutter Web derlemesi
-    Write-Host "`n==> 2. Flutter Web derleniyor (base-href: /app/)..." -ForegroundColor Cyan
-    & flutter build web --base-href /app/ --release
+    Write-Host "`n==> 2. Flutter Web derleniyor (base-href: /linereader/app/)..." -ForegroundColor Cyan
+    & flutter build web --base-href /linereader/app/ --release
     if ($LASTEXITCODE -ne 0) { throw "Flutter web derleme hatası!" }
 
     # 3) Dosyaları content/app içine taşı

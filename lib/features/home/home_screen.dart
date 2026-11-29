@@ -303,6 +303,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     _mobilePageController
       ..removeListener(_handleMobilePageScroll)
       ..dispose();
+    _browserBackController?.dispose();
     if (kIsWeb) {
       AppRouteController.shared.removeListener(_syncTabFromRouter);
     }
@@ -694,14 +695,24 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         );
 
         final bodyContent = useSwipeNavigation
-            ? PageView(
-                controller: _mobilePageController,
-                onPageChanged: _onMobilePageChanged,
-                children: <Widget>[
-                  _KeepAlivePage(child: mainMenuPage),
-                  _KeepAlivePage(child: browserPage),
-                  _KeepAlivePage(child: wordsPage),
-                ],
+            ? ValueListenableBuilder<bool>(
+                valueListenable: _browserBackController!.isWebPageActive,
+                builder: (context, isWebPageActive, _) {
+                  final lockPageSwipe =
+                      isWebPageActive && _activeStackIndex == _stackBrowserIndex;
+                  return PageView(
+                    controller: _mobilePageController,
+                    physics: lockPageSwipe
+                        ? const NeverScrollableScrollPhysics()
+                        : const PageScrollPhysics(),
+                    onPageChanged: _onMobilePageChanged,
+                    children: <Widget>[
+                      _KeepAlivePage(child: mainMenuPage),
+                      _KeepAlivePage(child: browserPage),
+                      _KeepAlivePage(child: wordsPage),
+                    ],
+                  );
+                },
               )
             : IndexedStack(
                 index: _activeStackIndex,
@@ -782,39 +793,65 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                               authController: authController,
                               placement: AppBannerPlacement.bottom,
                             ),
-                            NavigationBar(
-                              selectedIndex: navIndex,
-                              onDestinationSelected: _onDestinationSelected,
-                              destinations: <NavigationDestination>[
-                                NavigationDestination(
-                                  icon: const Icon(Icons.menu_book_outlined),
-                                  selectedIcon: const Icon(Icons.menu_book_rounded),
-                                  label: s.articlesTitle,
-                                ),
-                                NavigationDestination(
-                                  icon: const Icon(Icons.public_outlined),
-                                  selectedIcon: const Icon(Icons.public_rounded),
-                                  label: s.browserTitle,
-                                ),
-                                NavigationDestination(
-                                  icon: Badge(
-                                    isLabelVisible: totalWords > 0,
-                                    label: Text('$totalWords'),
-                                    child: const Icon(Icons.bookmarks_outlined),
+                            GestureDetector(
+                              behavior: HitTestBehavior.translucent,
+                              onHorizontalDragEnd: useSwipeNavigation
+                                  ? (details) {
+                                      final velocity =
+                                          details.primaryVelocity ?? 0;
+                                      if (velocity > 250 &&
+                                          _activeStackIndex >
+                                              _stackMainMenuIndex) {
+                                        _switchToStackIndex(
+                                          _activeStackIndex - 1,
+                                        );
+                                      } else if (velocity < -250 &&
+                                          _activeStackIndex <
+                                              _stackWordsIndex) {
+                                        _switchToStackIndex(
+                                          _activeStackIndex + 1,
+                                        );
+                                      }
+                                    }
+                                  : null,
+                              child: NavigationBar(
+                                selectedIndex: navIndex,
+                                onDestinationSelected: _onDestinationSelected,
+                                destinations: <NavigationDestination>[
+                                  NavigationDestination(
+                                    icon: const Icon(Icons.menu_book_outlined),
+                                    selectedIcon:
+                                        const Icon(Icons.menu_book_rounded),
+                                    label: s.articlesTitle,
                                   ),
-                                  selectedIcon: Badge(
-                                    isLabelVisible: totalWords > 0,
-                                    label: Text('$totalWords'),
-                                    child: const Icon(Icons.bookmarks),
+                                  NavigationDestination(
+                                    icon: const Icon(Icons.public_outlined),
+                                    selectedIcon:
+                                        const Icon(Icons.public_rounded),
+                                    label: s.browserTitle,
                                   ),
-                                  label: s.myWordsTitle,
-                                ),
-                                NavigationDestination(
-                                  icon: const Icon(Icons.settings_outlined),
-                                  selectedIcon: const Icon(Icons.settings_rounded),
-                                  label: s.t('Ayarlar', 'Settings'),
-                                ),
-                              ],
+                                  NavigationDestination(
+                                    icon: Badge(
+                                      isLabelVisible: totalWords > 0,
+                                      label: Text('$totalWords'),
+                                      child:
+                                          const Icon(Icons.bookmarks_outlined),
+                                    ),
+                                    selectedIcon: Badge(
+                                      isLabelVisible: totalWords > 0,
+                                      label: Text('$totalWords'),
+                                      child: const Icon(Icons.bookmarks),
+                                    ),
+                                    label: s.myWordsTitle,
+                                  ),
+                                  NavigationDestination(
+                                    icon: const Icon(Icons.settings_outlined),
+                                    selectedIcon:
+                                        const Icon(Icons.settings_rounded),
+                                    label: s.t('Ayarlar', 'Settings'),
+                                  ),
+                                ],
+                              ),
                             ),
                           ],
                         );

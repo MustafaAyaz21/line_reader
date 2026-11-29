@@ -358,24 +358,41 @@ function Publish-ArticlesToGitHub([int]$ArticleCount) {
 
     $stagedArgs = @("diff", "--cached", "--name-only", "--") + $pathsToStage
     $stagedRes = Invoke-GitInRepo $stagedArgs
-    if ([string]::IsNullOrWhiteSpace($stagedRes.StdOut)) {
-        return @{
-            ok           = $true
-            published    = $false
-            articleCount = $ArticleCount
-            message      = "Değişiklik yok; tüm makaleler ve ses dosyaları zaten yayında."
-        }
-    }
+    $hasStagedChanges = -not [string]::IsNullOrWhiteSpace($stagedRes.StdOut)
 
-    $commitMsg = "Update articles and audio ($ArticleCount makale)"
-    $commitArgs = @("commit", "-m", $commitMsg, "--") + $pathsToStage
-    $commitRes = Invoke-GitInRepo $commitArgs
-    if ($commitRes.ExitCode -ne 0) {
-        throw "git commit başarısız: $($commitRes.StdErr) $($commitRes.StdOut)"
+    if ($hasStagedChanges) {
+        $commitMsg = "Update articles and audio ($ArticleCount makale)"
+        $commitArgs = @("commit", "-m", $commitMsg, "--") + $pathsToStage
+        $commitRes = Invoke-GitInRepo $commitArgs
+        if ($commitRes.ExitCode -ne 0) {
+            throw "git commit başarısız: $($commitRes.StdErr) $($commitRes.StdOut)"
+        }
+    } else {
+        $aheadRes = Invoke-GitInRepo @("rev-list", "--count", "origin/main..HEAD")
+        $aheadCount = 0
+        [int]::TryParse($aheadRes.StdOut.Trim(), [ref]$aheadCount) | Out-Null
+        if ($aheadCount -le 0) {
+            return @{
+                ok           = $true
+                published    = $false
+                articleCount = $ArticleCount
+                message      = "Değişiklik yok; tüm makaleler ve ses dosyaları zaten yayında."
+            }
+        }
     }
 
     $pushRes = Invoke-GitInRepo @("push", "origin", "main")
     if ($pushRes.ExitCode -ne 0) {
+        Write-Host "[Git] Ilk push reddedildi, origin/main ile esitlenip tekrar deneniyor..." -ForegroundColor Yellow
+        $pullRes = Invoke-GitInRepo @("pull", "--rebase", "--autostash", "-X", "ours", "origin", "main")
+        if ($pullRes.ExitCode -eq 0) {
+            $pushRes = Invoke-GitInRepo @("push", "origin", "main")
+        } else {
+            Write-Host "[Git Pull Hata] $($pullRes.StdErr)" -ForegroundColor Red
+        }
+    }
+    if ($pushRes.ExitCode -ne 0) {
+        Write-Host "[Git Push Hata] $($pushRes.StdErr)" -ForegroundColor Red
         throw "Yerel olarak kaydedildi ancak GitHub'a gönderilemedi (internet veya kimlik doğrulama kontrol edin): $($pushRes.StdErr)"
     }
 
@@ -1419,16 +1436,30 @@ function Get-KokoroAudioJobStatus([string]$JobId) {
 
         $durationMs = 0
         $segments = @()
-        if (Test-Path $job.OutMeta) {
+
+        # 1) Öncelik: Yerel RTX 5060 Whisper ile milisaniye hassasiyetinde cümle hizalama
+        $localAlign = Invoke-LocalWhisperAlignAudio -AudioPath $job.OutWav -Content $job.Content
+        if ($null -ne $localAlign -and $localAlign.ok -and $null -ne $localAlign.segments -and $localAlign.segments.Count -gt 0) {
+            $segments = @($localAlign.segments)
+            if ($localAlign.duration_ms -gt 0) { $durationMs = [int]$localAlign.duration_ms }
+        }
+
+        # 2) Yedek: TTS betiğinin kendi ürettiği p/s/start_ms/end_ms zaman damgaları
+        if ($segments.Count -eq 0 -and (Test-Path $job.OutMeta)) {
             $metaObj = (Get-Content -Path $job.OutMeta -Raw -Encoding UTF8) | ConvertFrom-Json
             if ($metaObj.durationMs) { $durationMs = [int]$metaObj.durationMs }
             if ($null -ne $metaObj.segments) {
+                $segIdx = 0
                 foreach ($seg in $metaObj.segments) {
-                    $segments += @{
-                        text     = [string]$seg.text
+                    $pVal = if ($null -ne $seg.PSObject.Properties["p"]) { [int]$seg.p } else { 0 }
+                    $sVal = if ($null -ne $seg.PSObject.Properties["s"]) { [int]$seg.s } else { $segIdx }
+                    $segments += [ordered]@{
+                        p        = $pVal
+                        s        = $sVal
                         start_ms = [int]$seg.start_ms
                         end_ms   = [int]$seg.end_ms
                     }
+                    $segIdx++
                 }
             }
         }
@@ -1854,11 +1885,139 @@ function Invoke-GeminiGenerateAudio([string]$RawJson) {
     }
 }
 
+function Convert-AudioFileToTempWavFile([string]$InputPath) {
+    Add-Type -AssemblyName System.Runtime.WindowsRuntime
+    $asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+        $_.Name -eq 'AsTask' -and $_.IsGenericMethodDefinition -and $_.GetParameters().Count -eq 1
+    })[0]
+    $asTaskProgress = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+        $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncActionWithProgress`1'
+    })[0]
+
+    $null = [Windows.Storage.StorageFile, Windows.Storage, ContentType=WindowsRuntime]
+    $null = [Windows.Media.Transcoding.MediaTranscoder, Windows.Media.Transcoding, ContentType=WindowsRuntime]
+    $null = [Windows.Media.MediaProperties.MediaEncodingProfile, Windows.Media.MediaProperties, ContentType=WindowsRuntime]
+    $null = [Windows.Media.MediaProperties.AudioEncodingQuality, Windows.Media.MediaProperties, ContentType=WindowsRuntime]
+
+    $tempWav = Join-Path ([System.IO.Path]::GetTempPath()) "lr_align_$([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()).wav"
+    [System.IO.File]::WriteAllBytes($tempWav, [byte[]]@())
+
+    $srcTask = $asTaskGeneric.MakeGenericMethod([Windows.Storage.StorageFile]).Invoke($null, @([Windows.Storage.StorageFile]::GetFileFromPathAsync($InputPath)))
+    $srcTask.Wait() | Out-Null
+    $srcFile = $srcTask.Result
+
+    $dstTask = $asTaskGeneric.MakeGenericMethod([Windows.Storage.StorageFile]).Invoke($null, @([Windows.Storage.StorageFile]::GetFileFromPathAsync($tempWav)))
+    $dstTask.Wait() | Out-Null
+    $dstFile = $dstTask.Result
+
+    $profile = [Windows.Media.MediaProperties.MediaEncodingProfile]::CreateWav([Windows.Media.MediaProperties.AudioEncodingQuality]::Low)
+    $transcoder = New-Object Windows.Media.Transcoding.MediaTranscoder
+    $prepTask = $asTaskGeneric.MakeGenericMethod([Windows.Media.Transcoding.PrepareTranscodeResult]).Invoke($null, @($transcoder.PrepareFileTranscodeAsync($srcFile, $dstFile, $profile)))
+    $prepTask.Wait() | Out-Null
+    $prep = $prepTask.Result
+    if (-not $prep.CanTranscode) {
+        Remove-Item -Path $tempWav -Force -ErrorAction SilentlyContinue
+        throw "Ses -> WAV donusumu baslatilamadi ($($prep.FailureReason))."
+    }
+    $runTask = $asTaskProgress.MakeGenericMethod([double]).Invoke($null, @($prep.TranscodeAsync()))
+    $runTask.Wait() | Out-Null
+    return $tempWav
+}
+
+function Invoke-LocalWhisperAlignAudio {
+    param(
+        [string]$AudioPath,
+        [string]$Content
+    )
+
+    $scriptPath = Join-Path $PSScriptRoot "whisper_align.py"
+    if (-not (Test-Path $scriptPath) -or -not (Test-Path $AudioPath) -or [string]::IsNullOrWhiteSpace($Content)) {
+        return $null
+    }
+
+    $venvPython = $null
+    foreach ($candidate in @(
+        (Join-Path $PSScriptRoot ".venv_f5tts\Scripts\python.exe"),
+        (Join-Path $PSScriptRoot ".venv_chatterbox\Scripts\python.exe")
+    )) {
+        if (Test-Path $candidate) { $venvPython = $candidate; break }
+    }
+    if (-not $venvPython) { return $null }
+
+    $tmpDir = [System.IO.Path]::GetTempPath()
+    $stamp = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+    $txtPath = Join-Path $tmpDir "lr_align_${stamp}.txt"
+    $outPath = Join-Path $tmpDir "lr_align_${stamp}.json"
+    $tempWav = $null
+
+    try {
+        [System.IO.File]::WriteAllText($txtPath, $Content, (New-Object System.Text.UTF8Encoding($false)))
+        $wavForAlign = $AudioPath
+        if (-not $AudioPath.ToLowerInvariant().EndsWith(".wav")) {
+            $tempWav = Convert-AudioFileToTempWavFile -InputPath $AudioPath
+            $wavForAlign = $tempWav
+        }
+
+        Write-Host "[Whisper Yerel Hizalama] RTX GPU ile kelime bazli senkronizasyon calisiyor..." -ForegroundColor Cyan
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = $venvPython
+        $psi.Arguments = "`"$scriptPath`" `"$wavForAlign`" `"$txtPath`" `"$outPath`""
+        $psi.WorkingDirectory = $PSScriptRoot
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $true
+        $psi.RedirectStandardOutput = $false
+        $psi.RedirectStandardError = $false
+
+        $proc = New-Object System.Diagnostics.Process
+        $proc.StartInfo = $psi
+        $null = $proc.Start()
+        $finished = $proc.WaitForExit(120000)
+        if (-not $finished) {
+            try { $proc.Kill() } catch {}
+            Write-Host "[Whisper Yerel Hizalama] Zaman asimi (120 sn)." -ForegroundColor Yellow
+            return $null
+        }
+        $code = $proc.ExitCode
+        $proc.Dispose()
+
+        if ($code -eq 0 -and (Test-Path $outPath)) {
+            $raw = [System.IO.File]::ReadAllText($outPath, [System.Text.Encoding]::UTF8)
+            $parsed = $raw | ConvertFrom-Json
+            if ($parsed.ok -and $null -ne $parsed.segments -and $parsed.segments.Count -gt 0) {
+                $segs = @()
+                foreach ($seg in $parsed.segments) {
+                    $segs += [ordered]@{
+                        p        = [int]$seg.p
+                        s        = [int]$seg.s
+                        start_ms = [int]$seg.start_ms
+                        end_ms   = [int]$seg.end_ms
+                    }
+                }
+                Write-Host "[Whisper Yerel Hizalama] Basarili ($($parsed.device)): $($segs.Count) cumle, $($parsed.word_count) kelime hizalandi." -ForegroundColor Green
+                return @{
+                    ok          = $true
+                    duration_ms = [int]$parsed.duration_ms
+                    segments    = $segs
+                }
+            }
+        }
+    }
+    catch {
+        Write-Host "[Whisper Yerel Hizalama] Hata, yedek yonteme gecildi: $($_.Exception.Message)" -ForegroundColor Yellow
+    }
+    finally {
+        Remove-Item -Path $txtPath, $outPath -Force -ErrorAction SilentlyContinue
+        if ($tempWav) { Remove-Item -Path $tempWav -Force -ErrorAction SilentlyContinue }
+    }
+    return $null
+}
+
 function Try-AlignAudioSegmentsViaWorker {
     param(
-        [byte[]]$WavBytes,
+        [byte[]]$WavBytes = $null,
+        [string]$AudioUrl = "",
         [string]$Content,
-        [int]$DurationMs
+        [int]$DurationMs = 0
     )
 
     try {
@@ -1866,11 +2025,16 @@ function Try-AlignAudioSegmentsViaWorker {
         if ([string]::IsNullOrWhiteSpace($cfg.workerUrl) -or [string]::IsNullOrWhiteSpace($cfg.adminSecret)) {
             return $null
         }
-        $audioB64 = [Convert]::ToBase64String($WavBytes)
         $bodyObj = @{
-            audio_base64 = $audioB64
-            content      = $Content
-            duration_ms  = $DurationMs
+            content     = $Content
+            duration_ms = $DurationMs
+        }
+        if ($null -ne $WavBytes -and $WavBytes.Length -gt 0) {
+            $bodyObj["audio_base64"] = [Convert]::ToBase64String($WavBytes)
+        } elseif (-not [string]::IsNullOrWhiteSpace($AudioUrl)) {
+            $bodyObj["audio_url"] = $AudioUrl.Trim()
+        } else {
+            return $null
         }
         $bodyJson = $bodyObj | ConvertTo-Json -Depth 4 -Compress
         $targetUrl = "$($cfg.workerUrl.TrimEnd('/'))/admin/align-audio"
@@ -2079,7 +2243,7 @@ function Invoke-GeminiGenerateImage([string]$RawJson) {
         StatusCode = 200
         Body       = (@{
             ok                = $true
-            image_url         = "https://getlinereader.com/images/$fileName"
+            image_url         = "https://line-reader.pages.dev/images/$fileName"
             local_preview_url = "/images/$fileName"
             size_kb           = $sizeKb
             provider          = $providerUsed
@@ -2386,26 +2550,49 @@ try {
                     $rawBytes = [Convert]::FromBase64String($Matches[2])
                     $m4aBytes = $rawBytes
 
-                    if ($mimeSub -like "*wav*") {
-                        $m4aBytes = Convert-WavBytesToM4aBytes -WavBytes $rawBytes
-                    } elseif ($mimeSub -like "*mpeg*" -or $mimeSub -like "*mp3*") {
-                        $tmpMp3 = Join-Path ([System.IO.Path]::GetTempPath()) "lr_up_$([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()).mp3"
-                        try {
-                            [System.IO.File]::WriteAllBytes($tmpMp3, $rawBytes)
-                            $m4aBytes = Convert-Mp3FileToM4aBytes -Mp3Path $tmpMp3
-                        } finally {
-                            Remove-Item -Path $tmpMp3 -Force -ErrorAction SilentlyContinue
+                    $alignSrcPath = $null
+                    $tempAlignSrc = $null
+                    try {
+                        if ($mimeSub -like "*wav*") {
+                            $tempAlignSrc = Join-Path ([System.IO.Path]::GetTempPath()) "lr_up_${safeId}_$([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()).wav"
+                            [System.IO.File]::WriteAllBytes($tempAlignSrc, $rawBytes)
+                            $alignSrcPath = $tempAlignSrc
+                            $m4aBytes = Convert-WavBytesToM4aBytes -WavBytes $rawBytes
+                        } elseif ($mimeSub -like "*mpeg*" -or $mimeSub -like "*mp3*") {
+                            $tempAlignSrc = Join-Path ([System.IO.Path]::GetTempPath()) "lr_up_$([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()).mp3"
+                            [System.IO.File]::WriteAllBytes($tempAlignSrc, $rawBytes)
+                            $alignSrcPath = $tempAlignSrc
+                            $m4aBytes = Convert-Mp3FileToM4aBytes -Mp3Path $tempAlignSrc
+                        } else {
+                            $tempAlignSrc = Join-Path ([System.IO.Path]::GetTempPath()) "lr_up_$([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()).m4a"
+                            [System.IO.File]::WriteAllBytes($tempAlignSrc, $rawBytes)
+                            $alignSrcPath = $tempAlignSrc
                         }
-                    }
 
-                    if ($durationMs -le 0) {
-                        $durationMs = [int][math]::Max(1000, [math]::Round(($m4aBytes.Length * 8.0) / 96.0))
-                    }
+                        if ($durationMs -le 0) {
+                            $durationMs = [int][math]::Max(1000, [math]::Round(($m4aBytes.Length * 8.0) / 96.0))
+                        }
 
-                    $segments = @()
-                    if (-not [string]::IsNullOrWhiteSpace($contentText)) {
-                        $dummyPcm = New-Object byte[] ([int]($durationMs * 48))
-                        $segments = Compute-AudioSentenceSegments -Content $contentText -PcmBytes $dummyPcm -SampleRate 24000
+                        $segments = @()
+                        if (-not [string]::IsNullOrWhiteSpace($contentText)) {
+                            # 1) Öncelik: Yerel RTX 5060 Whisper ile birebir kelime/cümle senkronizasyonu
+                            $localAlign = Invoke-LocalWhisperAlignAudio -AudioPath $alignSrcPath -Content $contentText
+                            if ($null -ne $localAlign -and $localAlign.ok -and $localAlign.segments.Count -gt 0) {
+                                $segments = @($localAlign.segments)
+                                if ($localAlign.duration_ms -gt 0) { $durationMs = [int]$localAlign.duration_ms }
+                            }
+                            # 2) Yedek: Cloudflare Worker Whisper
+                            if ($segments.Count -eq 0) {
+                                $segments = Try-AlignAudioSegmentsViaWorker -WavBytes $m4aBytes -Content $contentText -DurationMs $durationMs
+                            }
+                            # 3) Son çare: Karakter ağırlıklı tahmin
+                            if ($null -eq $segments -or $segments.Count -eq 0) {
+                                $dummyPcm = New-Object byte[] ([int]($durationMs * 48))
+                                $segments = Compute-AudioSentenceSegments -Content $contentText -PcmBytes $dummyPcm -SampleRate 24000
+                            }
+                        }
+                    } finally {
+                        if ($tempAlignSrc) { Remove-Item -Path $tempAlignSrc -Force -ErrorAction SilentlyContinue }
                     }
 
                     if (-not (Test-Path $ContentAudioDir)) { New-Item -ItemType Directory -Path $ContentAudioDir -Force | Out-Null }
@@ -2431,6 +2618,60 @@ try {
                     Send-JsonObject -Response $res -StatusCode 400 -Payload @{
                         ok      = $false
                         message = "Geçerli bir ses dosyası (.mp3, .wav, .m4a) seçin."
+                    }
+                }
+            }
+            elseif ($method -eq "POST" -and $path -eq "/api/ai/align-audio") {
+                $body = Read-RequestBody $req
+                $parsed = $body | ConvertFrom-Json
+                $rawId = if ($parsed.id) { ([string]$parsed.id).Trim() } else { "" }
+                $safeId = [regex]::Replace($rawId.ToLowerInvariant(), '[^a-z0-9_-]+', '-').Trim('-')
+                $audioUrl = if ($parsed.audio_url) { ([string]$parsed.audio_url).Trim() } else { "" }
+                $contentText = if ($parsed.content) { ([string]$parsed.content).Replace("`r`n", "`n").Trim() } else { "" }
+                $durationMs = if ($parsed.duration_ms) { [int]$parsed.duration_ms } else { 0 }
+
+                if ([string]::IsNullOrWhiteSpace($contentText)) {
+                    Send-JsonObject -Response $res -StatusCode 400 -Payload @{ ok = $false; message = "Senkronize etmek için makale içeriği gerekli." }
+                } else {
+                    $localPath = $null
+                    $localBytes = $null
+                    if (-not [string]::IsNullOrWhiteSpace($safeId)) {
+                        foreach ($ext in @(".m4a", ".mp3", ".wav")) {
+                            $p1 = Join-Path $ContentAudioDir "$safeId$ext"
+                            $p2 = Join-Path $RootAudioDir "$safeId$ext"
+                            if (Test-Path $p1) { $localPath = $p1; $localBytes = [System.IO.File]::ReadAllBytes($p1); break }
+                            if (Test-Path $p2) { $localPath = $p2; $localBytes = [System.IO.File]::ReadAllBytes($p2); break }
+                        }
+                    }
+                    $segments = $null
+                    $usedLocalWhisper = $false
+                    if (-not [string]::IsNullOrWhiteSpace($localPath)) {
+                        $localAlign = Invoke-LocalWhisperAlignAudio -AudioPath $localPath -Content $contentText
+                        if ($null -ne $localAlign -and $localAlign.ok -and $localAlign.segments.Count -gt 0) {
+                            $segments = @($localAlign.segments)
+                            $usedLocalWhisper = $true
+                        }
+                    }
+                    if ($null -eq $segments -or $segments.Count -eq 0) {
+                        $segments = if ($null -ne $localBytes -and $localBytes.Length -gt 1024) {
+                            Try-AlignAudioSegmentsViaWorker -WavBytes $localBytes -Content $contentText -DurationMs $durationMs
+                        } else {
+                            Try-AlignAudioSegmentsViaWorker -AudioUrl $audioUrl -Content $contentText -DurationMs $durationMs
+                        }
+                    }
+                    if ($null -ne $segments -and $segments.Count -gt 0) {
+                        $srcLabel = if ($usedLocalWhisper) { "Yerel RTX Whisper" } else { "Cloudflare Whisper" }
+                        Send-JsonObject -Response $res -StatusCode 200 -Payload @{
+                            ok             = $true
+                            audio_segments = $segments
+                            count          = $segments.Count
+                            message        = "$srcLabel ile $($segments.Count) cümle birebir senkronize edildi."
+                        }
+                    } else {
+                        Send-JsonObject -Response $res -StatusCode 502 -Payload @{
+                            ok      = $false
+                            message = "Whisper senkronizasyonu yapılamadı. Yerel ses dosyasını veya Worker ayarlarını kontrol edin."
+                        }
                     }
                 }
             }
@@ -2462,7 +2703,7 @@ try {
                     Write-Host "[Kapak Yukle] Kaydedildi: $fileName ($sizeKb KB)" -ForegroundColor Green
                     Send-JsonObject -Response $res -StatusCode 200 -Payload @{
                         ok                = $true
-                        image_url         = "https://getlinereader.com/images/$fileName"
+                        image_url         = "https://line-reader.pages.dev/images/$fileName"
                         local_preview_url = "/images/$fileName"
                         size_kb           = $sizeKb
                     }

@@ -1,10 +1,25 @@
 import 'dart:typed_data';
 
+/// Disk veya RAM önbelleğinden dönen ses kaydı.
+class CachedWordAudio {
+  const CachedWordAudio({
+    this.bytes,
+    this.filePath,
+  });
+
+  final Uint8List? bytes;
+  final String? filePath;
+
+  bool get hasPlayableData =>
+      (filePath != null && filePath!.isNotEmpty) ||
+      (bytes != null && bytes!.isNotEmpty);
+}
+
 /// Platforma özgü kalıcı disk önbelleği arayüzü (Web için no-op stub).
 abstract class WordAudioDiskStore {
-  Future<Uint8List?> read(String cacheKey);
+  Future<CachedWordAudio?> read(String cacheKey);
 
-  Future<void> write(String cacheKey, Uint8List bytes);
+  Future<String?> write(String cacheKey, Uint8List bytes);
 
   Future<void> clear();
 }
@@ -17,10 +32,10 @@ class _NoopWordAudioDiskStore implements WordAudioDiskStore {
   const _NoopWordAudioDiskStore();
 
   @override
-  Future<Uint8List?> read(String cacheKey) async => null;
+  Future<CachedWordAudio?> read(String cacheKey) async => null;
 
   @override
-  Future<void> write(String cacheKey, Uint8List bytes) async {}
+  Future<String?> write(String cacheKey, Uint8List bytes) async => null;
 
   @override
   Future<void> clear() async {}
