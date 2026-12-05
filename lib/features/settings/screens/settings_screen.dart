@@ -173,17 +173,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
       if (auth.isAuthorizedStaff) {
         return s.t('Geliştirici • Sınırsız', 'Developer • Unlimited');
       }
-      if (auth.isUnlimited) {
-        return s.t('Premium Üye • Sınırsız', 'Premium Member • Unlimited');
-      }
       return s.t(
-        'Standart Hesap • ${auth.dailyRemainingToday} / ${auth.dailyTranslationLimit}',
-        'Standard Account • ${auth.dailyRemainingToday} / ${auth.dailyTranslationLimit}',
+        'Bulut Senkron Aktif • Sınırsız',
+        'Cloud Sync Active • Unlimited',
       );
     }
     return s.t(
-      'Misafir Modu • ${auth.guestRemainingToday} / ${AuthController.guestDailyTranslationLimit}',
-      'Guest Mode • ${auth.guestRemainingToday} / ${AuthController.guestDailyTranslationLimit}',
+      'Misafir Modu • Yerel Kullanım',
+      'Guest Mode • Local Only',
     );
   }
 
@@ -744,7 +741,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
   ) {
     final auth = widget.authController;
     final isAuthenticated = auth.isAuthenticated;
-    final isPremium = auth.isUnlimited;
     final activePreset = AppThemeController.shared.preset;
     final canSeeSpecialThemes = auth.hasSpecialThemes;
     final activeTitle = activePreset.titleForLocale(isEnglish: s.isEn);
@@ -758,8 +754,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 'Classic & 4 static color themes',
               ));
 
-    final animatedSubtitle = !isPremium
-        ? s.t("Premium'a özel", 'Premium only')
+    final animatedSubtitle = !isAuthenticated
+        ? s.t('Üye olup temayı kullanabilirsiniz', 'Sign up to use themes')
         : (activePreset.isAnimatedTheme && !activePreset.isSpecialTheme
             ? '${s.t('Seçili', 'Active')}: $activeTitle'
             : s.t(
@@ -815,9 +811,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
         const SizedBox(height: 10),
         _SettingsCategoryCard(
           key: const ValueKey<String>('settings_theme_cat_animated'),
-          icon: isPremium
+          icon: isAuthenticated
               ? Icons.auto_awesome_rounded
-              : Icons.workspace_premium_rounded,
+              : Icons.lock_outline_rounded,
           iconBg: colorScheme.secondaryContainer,
           iconColor: colorScheme.onSecondaryContainer,
           title: s.t('Hareketli Temalar', 'Animated Themes'),
@@ -838,7 +834,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       'Calm, eye-friendly vector animated themes. Auto-pauses when minimized to save battery.',
                     ),
               showAnimationControls: true,
-              requiresPremium: true,
+              requiresPremium: false,
               theme: th,
               colorScheme: cs,
               s: ls,
@@ -1382,7 +1378,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
           : s.t('E-posta', 'Email');
 
       if (auth.isUnlimited) {
-        final codeUsed = auth.entitlementCodeUsed;
         final isStaff = auth.isAuthorizedStaff;
         return Card(
           margin: EdgeInsets.zero,
@@ -1399,7 +1394,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       child: Icon(
                         isStaff
                             ? Icons.verified_user_rounded
-                            : Icons.workspace_premium_rounded,
+                            : Icons.person_rounded,
                         color: colorScheme.onPrimaryContainer,
                       ),
                     ),
@@ -1494,7 +1489,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                           Icon(
                             isStaff
                                 ? Icons.code_rounded
-                                : Icons.workspace_premium_rounded,
+                                : Icons.cloud_done_rounded,
                             size: 22,
                             color: colorScheme.primary,
                           ),
@@ -1503,7 +1498,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                             child: Text(
                               isStaff
                                   ? s.t('Geliştirici', 'Developer')
-                                  : s.t('Premium Üye', 'Premium Member'),
+                                  : s.t('Kişisel Hesap', 'Personal Account'),
                               style: theme.textTheme.titleMedium?.copyWith(
                                 color: colorScheme.onPrimaryContainer,
                                 fontWeight: FontWeight.w800,
@@ -1516,27 +1511,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       const SizedBox(height: 5),
                       Text(
                         s.t(
-                          'Sınırsız çeviri • Tarayıcı AI açık • Reklamsız',
-                          'Unlimited translations • Browser AI on • Ad-free',
+                          'Sınırsız çeviri • Tarayıcı AI açık • Bulut senkron aktif',
+                          'Unlimited translations • Browser AI on • Cloud sync active',
                         ),
                         style: theme.textTheme.bodySmall?.copyWith(
                           color: colorScheme.onPrimaryContainer,
                           fontWeight: FontWeight.w500,
                         ),
                       ),
-                      if (codeUsed != null && codeUsed.isNotEmpty) ...<Widget>[
-                        const SizedBox(height: 4),
-                        Text(
-                          s.t(
-                            'Aktif kod: $codeUsed',
-                            'Active code: $codeUsed',
-                          ),
-                          style: theme.textTheme.labelSmall?.copyWith(
-                            color: colorScheme.primary,
-                            fontWeight: FontWeight.w700,
-                          ),
-                        ),
-                      ],
                       if (isStaff) ...<Widget>[
                         const SizedBox(height: 12),
                         SizedBox(
@@ -1794,11 +1776,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       );
     }
 
-    // Misafir Modu (günlük 40 kelime)
-    final limit = AuthController.guestDailyTranslationLimit;
-    final remaining = auth.guestRemainingToday;
-    final usedFraction = ((limit - remaining) / limit).clamp(0.0, 1.0);
-
+    // Misafir Modu (kota yok, bulut senkron için giriş önerisi)
     return Card(
       margin: EdgeInsets.zero,
       child: Padding(
@@ -1829,12 +1807,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       ),
                       const SizedBox(height: 2),
                       Text(
-                        s.guestQuotaRemaining(remaining, limit),
+                        s.t(
+                          'Sınırsız çeviri • Bulut senkron için giriş yapın',
+                          'Unlimited translations • Sign in for cloud sync',
+                        ),
                         style: theme.textTheme.bodySmall?.copyWith(
-                          color: remaining == 0
-                              ? colorScheme.error
-                              : colorScheme.onSurfaceVariant,
-                          fontWeight: FontWeight.w600,
+                          color: colorScheme.onSurfaceVariant,
+                          fontWeight: FontWeight.w500,
                         ),
                       ),
                     ],
@@ -1843,18 +1822,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
               ],
             ),
             const SizedBox(height: 10),
-            ClipRRect(
-              borderRadius: BorderRadius.circular(999),
-              child: LinearProgressIndicator(
-                value: usedFraction,
-                minHeight: 6,
-                backgroundColor: colorScheme.surfaceContainerHighest,
-                color: remaining == 0 ? colorScheme.error : colorScheme.primary,
-              ),
-            ),
-            const SizedBox(height: 10),
             Text(
-              s.guestLimitNotice(limit),
+              s.t(
+                'Kelimelerini ve okuma ilerlemeni telefon ve bilgisayar arasında otomatik eşitlemek için hesabınla giriş yapabilirsin.',
+                'Sign in with your account to sync your words and reading progress automatically across phone and PC.',
+              ),
               style: theme.textTheme.bodySmall?.copyWith(
                 color: colorScheme.onSurfaceVariant,
                 height: 1.4,

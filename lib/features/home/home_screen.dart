@@ -1040,7 +1040,6 @@ class _DesktopSidebar extends StatelessWidget {
                 final displayName = isAuth && user != null
                     ? user.effectiveName
                     : s.t('Misafir Öğrenci', 'Guest Student');
-                final isUnlimited = authController.isUnlimited;
 
                 return Padding(
                   padding: const EdgeInsets.all(16),
@@ -1104,27 +1103,29 @@ class _DesktopSidebar extends StatelessWidget {
                                   const SizedBox(height: 2),
                                   Row(
                                     children: [
-                                      if (isUnlimited) ...[
-                                        const Icon(
-                                          Icons.star_rounded,
+                                      if (isAuth) ...[
+                                        Icon(
+                                          authController.isAuthorizedStaff
+                                              ? Icons.verified_user_rounded
+                                              : Icons.cloud_done_rounded,
                                           size: 13,
-                                          color: Color(0xFFEAB308),
+                                          color: colorScheme.primary,
                                         ),
-                                        const SizedBox(width: 3),
+                                        const SizedBox(width: 4),
                                         Text(
-                                          'Premium',
+                                          authController.isAuthorizedStaff
+                                              ? s.t('Geliştirici', 'Developer')
+                                              : s.t('Senkron Aktif', 'Synced'),
                                           style: theme.textTheme.labelSmall
                                               ?.copyWith(
-                                            color: const Color(0xFFEAB308),
+                                            color: colorScheme.primary,
                                             fontWeight: FontWeight.w700,
                                             fontSize: 11,
                                           ),
                                         ),
                                       ] else ...[
                                         Text(
-                                          isAuth
-                                              ? s.t('Standart', 'Standard')
-                                              : s.t('Giriş Yap', 'Sign In'),
+                                          s.t('Giriş Yap', 'Sign In'),
                                           style: theme.textTheme.labelSmall
                                               ?.copyWith(
                                             color: colorScheme.primary,

@@ -2008,16 +2008,7 @@ async function handleBrowserAiTranslate(request, env, user) {
     return jsonResponse({ error: "ai_binding_missing" }, 503);
   }
 
-  // D1 bağlıysa yalnızca yetkili (is_unlimited = 1) kullanıcılara AI aç.
-  if (env.DB) {
-    const ent = await getUserEntitlement(env.DB, user);
-    if (!ent.isUnlimited) {
-      return jsonResponse(
-        { error: "entitlement_required", message: "Tarayıcı AI yalnızca yetkili kullanıcılar içindir." },
-        403
-      );
-    }
-  }
+  // Kişisel / arkadaş grubu sürümü: giriş yapmış tüm Firebase kullanıcılarına Tarayıcı AI açıktır.
 
   let body;
   try {

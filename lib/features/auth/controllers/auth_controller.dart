@@ -68,20 +68,20 @@ class AuthController extends ChangeNotifier {
   bool get isGuest => _status == AuthSessionStatus.guest;
   bool get needsOnboarding => _status == AuthSessionStatus.unauthenticated;
 
-  /// Yalnızca kayıtlı ve sunucu (kod veya admin) tarafından yetkilendirilmiş
-  /// hesaplarda `true` döner: sınırsız çeviri, reklamsız kullanım ve Tarayıcı AI.
-  bool get isUnlimited => isAuthenticated && _isUnlimited;
-  String? get entitlementCodeUsed => isUnlimited ? _entitlementCodeUsed : null;
-  String? get entitlementRole => isUnlimited ? _entitlementRole : null;
+  /// Kişisel / Arkadaş Grubu sürümünde tüm kullanıcılar için çeviri, tarayıcı AI
+  /// ve reklamsız deneyim varsayılan olarak sınırsız açıktır.
+  bool get isUnlimited => true;
+  String? get entitlementCodeUsed => _entitlementCodeUsed;
+  String? get entitlementRole => _entitlementRole;
 
   /// Panelden "Yetkili" olarak işaretlenen hesaplarda `true` döner;
-  /// Ayarlar'da "Premium Üye" yerine "Yetkili" olarak gösterilir.
+  /// Ayarlar'da "Geliştirici" olarak gösterilir ve Geliştirici Paneli'ni açar.
   bool get isAuthorizedStaff =>
-      isUnlimited && _entitlementRole?.trim().toLowerCase() == 'admin';
+      isAuthenticated && _entitlementRole?.trim().toLowerCase() == 'admin';
 
   /// Kullanıcının gizli "Özel Temalar" bölümüne erişim hakkı.
-  /// Geliştirici (admin) hesaplar her zaman tüm özel temaları görür.
-  /// Misafir veya çıkış yapmış oturumlarda her zaman `false` döner.
+  /// Yalnızca sunucudan `has_special_themes` tanımlanan seçili hesaplar ve
+  /// geliştirici (admin) hesaplar görür; diğer kullanıcılarda gizli kalır.
   bool get hasSpecialThemes =>
       isAuthenticated && (_hasSpecialThemes || isAuthorizedStaff);
 
@@ -108,7 +108,7 @@ class AuthController extends ChangeNotifier {
         .clamp(0, dailyTranslationLimit);
   }
 
-  bool get hasReachedDailyLimit => !isUnlimited && dailyRemainingToday <= 0;
+  bool get hasReachedDailyLimit => false;
 
   // Geriye dönük uyumluluk getter'ları
   int get guestUsedToday => dailyUsedToday;
