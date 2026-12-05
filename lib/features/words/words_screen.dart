@@ -11,6 +11,9 @@ import '../../core/theme/app_theme.dart';
 import '../../core/tts/tts_service.dart';
 import '../../core/widgets/line_loading_indicator.dart';
 import '../../core/widgets/line_refresh_indicator.dart';
+import '../articles/controllers/article_reading_progress_controller.dart';
+import '../articles/controllers/personal_articles_controller.dart';
+import '../articles/screens/article_reader_screen.dart';
 import '../auth/controllers/auth_controller.dart';
 import '../settings/widgets/api_key_dialog.dart';
 import '../settings/widgets/settings_action_button.dart';
@@ -19,6 +22,8 @@ import '../translation/services/word_translation_service.dart';
 import '../update/controllers/app_update_controller.dart';
 import '../update/widgets/update_action_button.dart';
 import 'controllers/words_controller.dart';
+import 'learning/controllers/srs_review_controller.dart';
+import 'learning/screens/srs_review_screen.dart';
 import 'learning/screens/word_learning_hub_screen.dart';
 import 'list_words_screen.dart';
 import 'models/saved_word.dart';
@@ -119,10 +124,100 @@ class _WordsScreenState extends State<WordsScreen> {
   final Set<int> _selectedMeaningIndices = <int>{};
   final Set<String> _selectedSynonyms = <String>{};
   final Set<String> _selectedAntonyms = <String>{};
+  bool _isGeneratingStory = false;
   TtsService? _fallbackTtsService;
 
   TtsService _resolveTtsService() {
     return widget.ttsService ?? (_fallbackTtsService ??= TtsService());
+  }
+
+  Future<void> _openSrsReview() async {
+    await SrsReviewController.shared.load();
+    final allWords = await widget.controller.loadAllSavedWords();
+    if (!mounted) return;
+    final due = SrsReviewController.shared.dueWords(allWords);
+    if (due.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            context.l10n.t(
+              'Harika! Bugün tekrar edilecek kelime kalmadı.',
+              'Great! No words due for review today.',
+            ),
+          ),
+        ),
+      );
+      return;
+    }
+    await Navigator.of(context).push<void>(
+      MaterialPageRoute<void>(
+        builder: (_) => SrsReviewScreen(
+          dueWords: due,
+          ttsService: _resolveTtsService(),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _generatePersonalVocabularyStory() async {
+    if (_isGeneratingStory) return;
+    await SrsReviewController.shared.load();
+    final allWords = await widget.controller.loadAllSavedWords();
+    if (!mounted) return;
+
+    final picked = SrsReviewController.shared.pickWordsForStory(
+      allWords,
+      limit: 12,
+    );
+    if (picked.length < 2) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            context.l10n.t(
+              'Kişisel hikâye üretmek için önce en az 2 kelime kaydetmelisin.',
+              'Save at least 2 words first to generate a personal story.',
+            ),
+          ),
+        ),
+      );
+      return;
+    }
+
+    setState(() => _isGeneratingStory = true);
+    try {
+      final res = await SrsReviewController.shared.generatePersonalStory(
+        words: picked.map((w) => w.word).toList(growable: false),
+        level: 'B1',
+      );
+      if (!mounted) return;
+      if (!res.ok || res.content.isEmpty) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(res.error ?? 'Hikâye üretilemedi.')),
+        );
+        return;
+      }
+
+      final created = await PersonalArticlesController.shared.addArticle(
+        title: res.title,
+        content: res.content,
+        level: res.level,
+      );
+      if (!mounted) return;
+      await Navigator.of(context).push<void>(
+        MaterialPageRoute<void>(
+          builder: (_) => ArticleReaderScreen(
+            article: created,
+            readingProgressController: ArticleReadingProgressController.shared,
+            ttsService: _resolveTtsService(),
+            authController: widget.authController,
+          ),
+        ),
+      );
+    } finally {
+      if (mounted) {
+        setState(() => _isGeneratingStory = false);
+      }
+    }
   }
 
   void _openLearningHub() {
@@ -1577,11 +1672,77 @@ class _WordsScreenState extends State<WordsScreen> {
 
     final totalWords = lists.fold<int>(0, (sum, l) => sum + l.wordCount);
 
+    final smartStudyBanner = totalWords > 0
+        ? Padding(
+            padding: const EdgeInsets.fromLTRB(16, 6, 16, 10),
+            child: Row(
+              children: <Widget>[
+                Expanded(
+                  child: FilledButton.tonalIcon(
+                    key: const ValueKey<String>('words_srs_review_btn'),
+                    onPressed: _openSrsReview,
+                    icon: const Icon(Icons.psychology_rounded, size: 18),
+                    label: Text(
+                      s.t('Akıllı Tekrar (SRS)', 'Smart Review'),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    style: FilledButton.styleFrom(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 12,
+                      ),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(14),
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: OutlinedButton.icon(
+                    key: const ValueKey<String>('words_ai_story_btn'),
+                    onPressed: _isGeneratingStory
+                        ? null
+                        : _generatePersonalVocabularyStory,
+                    icon: _isGeneratingStory
+                        ? const SizedBox(
+                            width: 16,
+                            height: 16,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : const Icon(Icons.auto_stories_rounded, size: 18),
+                    label: Text(
+                      _isGeneratingStory
+                          ? s.t('Yazılıyor...', 'Writing...')
+                          : s.t('Kelimelerimle Hikâye', 'Story from Words'),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    style: OutlinedButton.styleFrom(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 12,
+                      ),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(14),
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          )
+        : const SizedBox.shrink();
+
     final listView = ListView.builder(
       padding: const EdgeInsets.fromLTRB(0, 4, 0, 88),
-      itemCount: lists.length,
+      itemCount: lists.length + (totalWords > 0 ? 1 : 0),
       itemBuilder: (context, index) {
-        final list = lists[index];
+        if (totalWords > 0 && index == 0) {
+          return smartStudyBanner;
+        }
+        final list = lists[totalWords > 0 ? index - 1 : index];
         return WordListCard(
           list: list,
           onTap: () => _openList(context, list),

@@ -156,6 +156,53 @@ class ArticleAudioPlayerBar extends StatelessWidget {
                             },
                           ),
                         ),
+                        const SizedBox(width: 6),
+                        InkWell(
+                          key: const ValueKey<String>(
+                            'audio_sentence_loop_button',
+                          ),
+                          borderRadius: BorderRadius.circular(999),
+                          onTap: controller.toggleSentenceLoop,
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 8,
+                              vertical: 4,
+                            ),
+                            decoration: BoxDecoration(
+                              color: controller.isSentenceLoopEnabled
+                                  ? accent.withAlpha(38)
+                                  : palette.dividerColor.withAlpha(90),
+                              borderRadius: BorderRadius.circular(999),
+                              border: controller.isSentenceLoopEnabled
+                                  ? Border.all(color: accent.withAlpha(140))
+                                  : null,
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: <Widget>[
+                                Icon(
+                                  Icons.repeat_one_rounded,
+                                  size: 14,
+                                  color: controller.isSentenceLoopEnabled
+                                      ? accent
+                                      : palette.secondaryTextColor,
+                                ),
+                                const SizedBox(width: 3),
+                                Text(
+                                  s.t('Döngü', 'Loop'),
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.w700,
+                                    color: controller.isSentenceLoopEnabled
+                                        ? accent
+                                        : palette.secondaryTextColor,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 4),
                         IconButton(
                           key: const ValueKey<String>('audio_close_button'),
                           onPressed: controller.closePlayer,

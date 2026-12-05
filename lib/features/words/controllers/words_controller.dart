@@ -80,6 +80,19 @@ class WordsController extends ChangeNotifier {
     }
   }
 
+  /// Tüm listelerdeki tüm kayıtlı kelimeleri tek seferde yükler (SRS & AI Hikâye için).
+  Future<List<SavedWord>> loadAllSavedWords() async {
+    final allLists = _lists ?? await _repository.getAllLists();
+    final result = <SavedWord>[];
+    for (final list in allLists) {
+      try {
+        final listWords = await _repository.getWordsByList(list.id);
+        result.addAll(listWords);
+      } catch (_) {}
+    }
+    return result;
+  }
+
   /// Eski çağrı noktalarıyla uyumluluk için listeleri yeniler.
   Future<void> loadWords() async {
     await loadLists();

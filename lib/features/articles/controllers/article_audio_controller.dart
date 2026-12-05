@@ -317,7 +317,7 @@ class ArticleAudioController extends ChangeNotifier {
     _attachPodcastListeners();
   }
 
-  static const List<double> speedOptions = <double>[0.75, 1.0, 1.25, 1.5];
+  static const List<double> speedOptions = <double>[0.75, 0.85, 1.0, 1.25, 1.5];
 
   final Article article;
   final List<String> paragraphs;
@@ -340,6 +340,14 @@ class ArticleAudioController extends ChangeNotifier {
   bool _podcastLoaded = false;
   bool _ttsConfigured = false;
   bool _isDisposed = false;
+  bool _isSentenceLoopEnabled = false;
+
+  bool get isSentenceLoopEnabled => _isSentenceLoopEnabled;
+
+  void toggleSentenceLoop() {
+    _isSentenceLoopEnabled = !_isSentenceLoopEnabled;
+    _safeNotify();
+  }
 
   int _currentSentenceIndex = 0;
   int _ttsGeneration = 0;
@@ -415,6 +423,23 @@ class ArticleAudioController extends ChangeNotifier {
       }
       _position = pos;
       positionNotifier.value = pos;
+
+      // Tek Cümle Döngüsü (Shadowing): aktif cümle bitince aynı cümlenin başına sar
+      if (_isSentenceLoopEnabled && _isPlaying && _sentences.isNotEmpty) {
+        final seg = _segmentForGlobalSentence(_currentSentenceIndex);
+        final endMs = seg?.endMs ??
+            (_currentSentenceIndex + 1 < _sentences.length
+                ? _startMsForSentence(_currentSentenceIndex + 1)
+                : _duration.inMilliseconds);
+        if (endMs > 200 && pos.inMilliseconds >= endMs - 60) {
+          final targetMs = _seekTargetMsForSentence(_currentSentenceIndex);
+          _ignorePositionEventsUntil =
+              DateTime.now().add(const Duration(milliseconds: 350));
+          unawaited(_podcastPlayer.seek(Duration(milliseconds: targetMs)));
+          return;
+        }
+      }
+
       final mapped = _sentenceIndexForPosition(pos);
       if (mapped != _currentSentenceIndex) {
         _currentSentenceIndex = mapped;
@@ -1062,6 +1087,19 @@ class ArticleAudioController extends ChangeNotifier {
         generation != _ttsGeneration ||
         !_isPlaying ||
         _mode != ArticleAudioMode.deviceTts) {
+      return;
+    }
+
+    if (_isSentenceLoopEnabled) {
+      Future<void>.delayed(const Duration(milliseconds: 450), () {
+        if (_isDisposed ||
+            generation != _ttsGeneration ||
+            !_isPlaying ||
+            _mode != ArticleAudioMode.deviceTts) {
+          return;
+        }
+        _playDeviceTtsAt(_currentSentenceIndex);
+      });
       return;
     }
 

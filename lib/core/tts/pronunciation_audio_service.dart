@@ -36,7 +36,7 @@ class PronunciationAudioService {
     http.Client? httpClient,
     WordAudioCacheService? cacheService,
     List<String>? cloudflareTtsEndpoints,
-    bool enableCloudflareTts = false,
+    bool enableCloudflareTts = true,
   })  : _httpClient = httpClient ?? http.Client(),
         _ownsClient = httpClient == null,
         _cacheService = cacheService ?? WordAudioCacheService.shared,

@@ -10,10 +10,12 @@ import '../../../core/widgets/line_loading_indicator.dart';
 import '../../../core/widgets/line_refresh_indicator.dart';
 import '../../articles/controllers/article_reading_progress_controller.dart';
 import '../../articles/controllers/articles_controller.dart';
+import '../../articles/controllers/personal_articles_controller.dart';
 import '../../articles/models/article.dart';
 import '../../articles/models/article_level.dart';
 import '../../articles/models/article_reading_progress.dart';
 import '../../articles/screens/article_reader_screen.dart';
+import '../../articles/widgets/add_personal_article_dialog.dart';
 import '../../auth/controllers/auth_controller.dart';
 import '../../auth/screens/auth_screen.dart';
 import '../../browser/browser_screen.dart';
@@ -72,9 +74,25 @@ class _MainMenuScreenState extends State<MainMenuScreen> {
   ArticleLevel? _selectedLevel;
 
   @override
+  void initState() {
+    super.initState();
+    PersonalArticlesController.shared.load();
+  }
+
+  @override
   void dispose() {
     _searchController.dispose();
     super.dispose();
+  }
+
+  Future<void> _openAddPersonalArticle(
+    BuildContext context,
+    ArticleReadingProgressController progressController,
+  ) async {
+    final created = await AddPersonalArticleDialog.show(context);
+    if (created != null && context.mounted) {
+      _openResumeArticle(context, created, progressController);
+    }
   }
 
   void _openResumeArticle(
@@ -100,6 +118,8 @@ class _MainMenuScreenState extends State<MainMenuScreen> {
   }
 
   Article? _findVisibleArticleById(String articleId) {
+    final personal = PersonalArticlesController.shared.findById(articleId);
+    if (personal != null) return personal;
     final controller = widget.articlesController;
     if (controller == null) return null;
     for (final article in controller.articles) {
@@ -110,6 +130,171 @@ class _MainMenuScreenState extends State<MainMenuScreen> {
     return null;
   }
 
+  Widget _buildPersonalArticlesSection(
+    BuildContext context,
+    ArticleReadingProgressController progressController, {
+    required bool isDesktop,
+  }) {
+    final personalList = PersonalArticlesController.shared.articles;
+    if (personalList.isEmpty) return const SizedBox.shrink();
+
+    final s = context.l10n;
+    final theme = Theme.of(context);
+    final colorScheme = theme.colorScheme;
+    final query = _searchController.text.trim().toLowerCase();
+
+    final visible = personalList.where((a) {
+      if (query.isEmpty) return true;
+      return a.title.toLowerCase().contains(query) ||
+          a.content.toLowerCase().contains(query);
+    }).toList(growable: false);
+
+    if (visible.isEmpty) return const SizedBox.shrink();
+
+    return Padding(
+      padding: EdgeInsets.only(
+        top: isDesktop ? 4 : 14,
+        bottom: isDesktop ? 24 : 4,
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          Row(
+            children: <Widget>[
+              Icon(
+                Icons.bookmark_added_rounded,
+                size: 18,
+                color: colorScheme.primary,
+              ),
+              const SizedBox(width: 6),
+              Text(
+                s.t(
+                  'Benim Metinlerim (${visible.length})',
+                  'My Texts (${visible.length})',
+                ),
+                style: theme.textTheme.titleSmall?.copyWith(
+                  fontWeight: FontWeight.w800,
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          SizedBox(
+            height: 126,
+            child: ListView.separated(
+              scrollDirection: Axis.horizontal,
+              itemCount: visible.length,
+              separatorBuilder: (_, __) => const SizedBox(width: 12),
+              itemBuilder: (context, idx) {
+                final item = visible[idx];
+                final prog = progressController.progressForArticle(item.id);
+                final pct = prog != null ? (prog.progress * 100).round() : 0;
+                return SizedBox(
+                  width: isDesktop ? 270 : 244,
+                  child: Card(
+                    margin: EdgeInsets.zero,
+                    clipBehavior: Clip.antiAlias,
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(16),
+                      side: BorderSide(
+                        color: colorScheme.outlineVariant.withAlpha(80),
+                      ),
+                    ),
+                    child: InkWell(
+                      onTap: () =>
+                          _openResumeArticle(context, item, progressController),
+                      child: Padding(
+                        padding: const EdgeInsets.all(12),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: <Widget>[
+                            Row(
+                              children: <Widget>[
+                                Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 7,
+                                    vertical: 2,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: colorScheme.primaryContainer,
+                                    borderRadius: BorderRadius.circular(6),
+                                  ),
+                                  child: Text(
+                                    item.level.isNotEmpty ? item.level : 'B1',
+                                    style: theme.textTheme.labelSmall?.copyWith(
+                                      color: colorScheme.onPrimaryContainer,
+                                      fontWeight: FontWeight.w800,
+                                      fontSize: 10.5,
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(width: 6),
+                                Text(
+                                  item.readingTimeLabel,
+                                  style: theme.textTheme.labelSmall?.copyWith(
+                                    color: colorScheme.onSurfaceVariant,
+                                  ),
+                                ),
+                                if (pct > 0) ...<Widget>[
+                                  const SizedBox(width: 6),
+                                  Text(
+                                    '%$pct',
+                                    style: theme.textTheme.labelSmall?.copyWith(
+                                      color: colorScheme.primary,
+                                      fontWeight: FontWeight.w700,
+                                    ),
+                                  ),
+                                ],
+                                const Spacer(),
+                                InkWell(
+                                  borderRadius: BorderRadius.circular(999),
+                                  onTap: () => PersonalArticlesController.shared
+                                      .deleteArticle(item.id),
+                                  child: Padding(
+                                    padding: const EdgeInsets.all(2),
+                                    child: Icon(
+                                      Icons.delete_outline_rounded,
+                                      size: 16,
+                                      color: colorScheme.onSurfaceVariant,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                            const SizedBox(height: 8),
+                            Text(
+                              item.title,
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                              style: theme.textTheme.titleSmall?.copyWith(
+                                fontWeight: FontWeight.w700,
+                                height: 1.25,
+                              ),
+                            ),
+                            const Spacer(),
+                            Text(
+                              item.summary,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: theme.textTheme.bodySmall?.copyWith(
+                                color: colorScheme.onSurfaceVariant,
+                                fontSize: 11.5,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                );
+              },
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final isWideScreen = MediaQuery.of(context).size.width >= 840;
@@ -118,6 +303,7 @@ class _MainMenuScreenState extends State<MainMenuScreen> {
 
     final listenables = <Listenable>[
       progressController,
+      PersonalArticlesController.shared,
       if (widget.articlesController != null) widget.articlesController!,
     ];
 
@@ -303,7 +489,25 @@ class _MainMenuScreenState extends State<MainMenuScreen> {
                     ),
                   ),
 
-                  const SizedBox(width: 16),
+                  const SizedBox(width: 12),
+
+                  // Personal Text / URL Import Button
+                  FilledButton.tonalIcon(
+                    key: const ValueKey<String>('main_menu_add_personal_desktop'),
+                    onPressed: () =>
+                        _openAddPersonalArticle(context, progressController),
+                    icon: const Icon(Icons.add_rounded, size: 18),
+                    label: Text(s.t('Metin / Link', 'Add Text / URL')),
+                    style: FilledButton.styleFrom(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 10,
+                      ),
+                      visualDensity: VisualDensity.compact,
+                    ),
+                  ),
+
+                  const SizedBox(width: 8),
 
                   // Actions
                   IconButton(
@@ -379,6 +583,13 @@ class _MainMenuScreenState extends State<MainMenuScreen> {
                                 ),
                               );
                             },
+                          ),
+
+                          // Personal Articles Section (Desktop)
+                          _buildPersonalArticlesSection(
+                            context,
+                            progressController,
+                            isDesktop: true,
                           ),
 
                           // Hero Featured Article Banner
@@ -690,6 +901,43 @@ class _MainMenuScreenState extends State<MainMenuScreen> {
                                   ),
                               ],
                             ),
+                          ),
+
+                          // Quick Add Personal Text / URL button (Mobile)
+                          Padding(
+                            padding: const EdgeInsets.only(top: 12),
+                            child: OutlinedButton.icon(
+                              key: const ValueKey<String>(
+                                'main_menu_add_personal_mobile',
+                              ),
+                              onPressed: () => _openAddPersonalArticle(
+                                context,
+                                progressController,
+                              ),
+                              icon: const Icon(Icons.note_add_rounded, size: 18),
+                              label: Text(
+                                s.t(
+                                  'Kendi Metnini veya Linkini Ekle',
+                                  'Add Your Own Text or URL',
+                                ),
+                              ),
+                              style: OutlinedButton.styleFrom(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 14,
+                                  vertical: 11,
+                                ),
+                                shape: RoundedRectangleBorder(
+                                  borderRadius: BorderRadius.circular(14),
+                                ),
+                              ),
+                            ),
+                          ),
+
+                          // Personal Articles Section (Mobile)
+                          _buildPersonalArticlesSection(
+                            context,
+                            progressController,
+                            isDesktop: false,
                           ),
 
                           // Guest Sign In Banner (if guest)

@@ -80,9 +80,24 @@ export default {
       return handleDictionaryProxy(request, env, url);
     }
 
+    // 2.65) Herkese açık CORS engelsiz kelime telaffuz MP3 köprüsü (Gerçek insan sözlük MP3 + Google TTS)
+    if (method === "GET" && path === "/tts") {
+      return handlePronunciationTtsProxy(request, url);
+    }
+
     // 2.7) Herkese açık web arama köprüsü (DuckDuckGo CORS engelsiz arama)
     if ((method === "GET" || method === "POST") && path === "/search") {
       return handleSearchProxy(request, env, url);
+    }
+
+    // 2.75) Kişisel makale/link metin çıkarıcı (CORS engelsiz URL -> temiz paragraf metni)
+    if (method === "POST" && path === "/extract-url") {
+      return handleExtractUrlArticle(request);
+    }
+
+    // 2.76) Kullanıcının kaydettiği kelimelerle kişisel mini hikâye üretici (Faz 3)
+    if (method === "POST" && path === "/generate-story") {
+      return handleGeneratePersonalStory(request, env);
     }
 
     // 2.8) Şifre sıfırlama (Özel Line Reader HTML şablonlu e-posta — Resend)
@@ -256,16 +271,16 @@ async function handleDictionaryProxy(request, env, url) {
     // Google Translate ve (tek kelimeyse) dictionaryapi.dev doğrulamasını PARALEL çalıştır!
     const [res, dictCheck] = await Promise.all([
       fetch(googleUrl.toString(), {
-        signal: AbortSignal.timeout(1200),
+        signal: AbortSignal.timeout(3500),
         headers: {
-          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
           "Accept": "*/*",
         },
       }).catch(() => null),
       isSingleEnglishWord
         ? fetch(
             `https://api.dictionaryapi.dev/api/v2/entries/en/${encodeURIComponent(query.toLowerCase())}`,
-            { signal: AbortSignal.timeout(2000) }
+            { signal: AbortSignal.timeout(2500) }
           ).catch(() => null)
         : Promise.resolve(null),
     ]);
@@ -310,7 +325,23 @@ async function handleDictionaryProxy(request, env, url) {
       return cacheAndReturn(jsonResponse(didYouMeanPayload, 200));
     }
 
-    // Kelime geçerli bir İngilizce kelime (veya çok kelimeli ifade) -> Cloudflare AI ile zengin Türkçe anlam üret!
+    // Çok kelimeli cümle/ifade ise önce ücretsiz MyMemory + AI cümle çevirisi dene (asla 502 dönme)
+    const wordTokens = query.split(/\s+/).filter(Boolean);
+    if (wordTokens.length >= 3) {
+      const sentenceBundle = await translateSentenceFallbackBundle(env, query, sl, tl);
+      if (sentenceBundle) {
+        return cacheAndReturn(new Response(JSON.stringify(sentenceBundle), {
+          status: 200,
+          headers: {
+            ...CORS_HEADERS,
+            "Content-Type": "application/json; charset=utf-8",
+            "Cache-Control": "public, max-age=86400, s-maxage=604800",
+          },
+        }));
+      }
+    }
+
+    // Kelime geçerli bir İngilizce kelime (veya kısa ifade) -> Cloudflare AI ile zengin Türkçe anlam üret!
     const aiBundle = await generateAiDictionaryBundle(env, query, sl, tl);
     if (aiBundle) {
       if (isSingleEnglishWord && env && env.DB) {
@@ -355,6 +386,138 @@ async function handleDictionaryProxy(request, env, url) {
   } catch (err) {
     return jsonResponse({ error: "proxy_failed", details: String(err) }, 500);
   }
+}
+
+async function translateSentenceFallbackBundle(env, text, sl = "en", tl = "tr") {
+  // 1) Ücretsiz MyMemory cümle çevirisi (hızlı, API anahtarsız)
+  try {
+    const mmUrl = `https://api.mymemory.translated.net/get?q=${encodeURIComponent(text.slice(0, 480))}&langpair=${encodeURIComponent(sl)}|${encodeURIComponent(tl)}`;
+    const mmRes = await fetch(mmUrl, { signal: AbortSignal.timeout(3500) });
+    if (mmRes.ok) {
+      const mmData = await mmRes.json();
+      const translated = String(mmData?.responseData?.translatedText || "").trim();
+      if (translated && translated.toLowerCase() !== text.toLowerCase() && !translated.toUpperCase().includes("MYMEMORY WARNING")) {
+        return [[[translated, text, null, null, 10]], null, sl];
+      }
+    }
+  } catch (_) {}
+
+  // 2) Cloudflare Workers AI doğal cümle çevirisi
+  if (env && env.AI) {
+    try {
+      const aiRes = await env.AI.run(PRIMARY_AI_MODEL, {
+        messages: [
+          {
+            role: "system",
+            content: "Translate the given English sentence or phrase into natural, accurate Turkish. Return ONLY the Turkish translation and nothing else.",
+          },
+          { role: "user", content: text.slice(0, 600) },
+        ],
+        max_tokens: 220,
+        temperature: 0.1,
+      });
+      const translated = String(aiRes?.response || "").trim().replace(/^["']|["']$/g, "");
+      if (translated) {
+        return [[[translated, text, null, null, 10]], null, sl];
+      }
+    } catch (_) {}
+  }
+  return null;
+}
+
+async function handlePronunciationTtsProxy(request, url) {
+  const rawWord = String(url.searchParams.get("word") || url.searchParams.get("q") || "").trim();
+  const accent = String(url.searchParams.get("accent") || "us").trim().toLowerCase() === "uk" ? "uk" : "us";
+  const cleaned = rawWord.replace(/\s+/g, " ").trim().slice(0, 80);
+  if (!cleaned) {
+    return jsonResponse({ error: "missing_word" }, 400);
+  }
+
+  const cacheKey = new Request(`https://cache.linereader.internal/tts/v1/${accent}/${encodeURIComponent(cleaned.toLowerCase())}`);
+  const edgeCache = typeof caches !== "undefined" ? caches.default : null;
+  if (edgeCache) {
+    try {
+      const cached = await edgeCache.match(cacheKey);
+      if (cached) return cached;
+    } catch (_) {}
+  }
+
+  const respondAudio = (buf, contentType = "audio/mpeg") => {
+    const res = new Response(buf, {
+      status: 200,
+      headers: {
+        ...CORS_HEADERS,
+        "Content-Type": contentType,
+        "Cache-Control": "public, max-age=604800, s-maxage=2592000",
+      },
+    });
+    if (edgeCache) {
+      try { edgeCache.put(cacheKey, res.clone()).catch(() => {}); } catch (_) {}
+    }
+    return res;
+  };
+
+  // 1) Tek kelimeyse önce dictionaryapi.dev gerçek insan stüdyo MP3'ünü sunucu tarafından çek (CORS engelsiz)
+  if (/^[a-zA-Z'-]+$/.test(cleaned)) {
+    try {
+      const dictRes = await fetch(
+        `https://api.dictionaryapi.dev/api/v2/entries/en/${encodeURIComponent(cleaned.toLowerCase())}`,
+        { signal: AbortSignal.timeout(2500) }
+      );
+      if (dictRes.ok) {
+        const entries = await dictRes.json();
+        const urls = [];
+        if (Array.isArray(entries)) {
+          for (const e of entries) {
+            for (const ph of (e?.phonetics || [])) {
+              const a = String(ph?.audio || "").trim();
+              if (a.startsWith("http")) urls.push(a);
+            }
+          }
+        }
+        // Tercih edilen aksanı (us/uk) öne al
+        urls.sort((a, b) => {
+          const al = a.toLowerCase();
+          const bl = b.toLowerCase();
+          const aMatch = accent === "uk" ? (al.includes("-uk") || al.includes("_gb")) : (al.includes("-us") || al.includes("_us"));
+          const bMatch = accent === "uk" ? (bl.includes("-uk") || bl.includes("_gb")) : (bl.includes("-us") || bl.includes("_us"));
+          return (bMatch ? 1 : 0) - (aMatch ? 1 : 0);
+        });
+        for (const audioUrl of urls.slice(0, 2)) {
+          try {
+            const mp3Res = await fetch(audioUrl, { signal: AbortSignal.timeout(3000) });
+            if (mp3Res.ok) {
+              const buf = await mp3Res.arrayBuffer();
+              if (buf.byteLength > 512) {
+                return respondAudio(buf, mp3Res.headers.get("content-type") || "audio/mpeg");
+              }
+            }
+          } catch (_) {}
+        }
+      }
+    } catch (_) {}
+  }
+
+  // 2) Yedek: Google Translate doğal insan sesi TTS MP3 (US / UK)
+  try {
+    const tl = accent === "uk" ? "en-GB" : "en-US";
+    const gTtsUrl = `https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob&tl=${tl}&q=${encodeURIComponent(cleaned)}`;
+    const ttsRes = await fetch(gTtsUrl, {
+      signal: AbortSignal.timeout(3500),
+      headers: {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+        "Referer": "https://translate.google.com/",
+      },
+    });
+    if (ttsRes.ok) {
+      const buf = await ttsRes.arrayBuffer();
+      if (buf.byteLength > 512) {
+        return respondAudio(buf, "audio/mpeg");
+      }
+    }
+  } catch (_) {}
+
+  return jsonResponse({ error: "tts_unavailable" }, 404);
 }
 
 async function generateAiDictionaryBundle(env, word, sl = "en", tl = "tr") {
@@ -3935,6 +4098,197 @@ async function handleAdminRequest(request, env, path, method) {
   }
 
   return jsonResponse({ ok: false, error: "not_found" }, 404);
+}
+
+async function handleGeneratePersonalStory(request, env) {
+  if (!env || !env.AI) {
+    return jsonResponse({ ok: false, message: "Workers AI bağlı değil." }, 503);
+  }
+  let body = {};
+  try {
+    body = await request.json();
+  } catch (_) {}
+
+  const rawWords = Array.isArray(body?.words) ? body.words : [];
+  const words = rawWords
+    .map((w) => String(w || "").trim())
+    .filter((w) => w.length >= 2 && w.length <= 40)
+    .slice(0, 15);
+  if (words.length < 2) {
+    return jsonResponse({ ok: false, message: "Hikâye üretmek için en az 2 kayıtlı kelime gerekli." }, 400);
+  }
+
+  const level = ["A1", "A2", "B1", "B2", "C1", "C2"].includes(String(body?.level || "").toUpperCase())
+    ? String(body.level).toUpperCase()
+    : "B1";
+
+  const systemPrompt = [
+    "You are an engaging English language story author.",
+    `Write a natural, vivid, enjoyable ${level}-level short story (3 to 4 paragraphs, ~200-260 words total) in English that naturally incorporates EVERY SINGLE ONE of the user's target vocabulary words.`,
+    'Return ONLY valid JSON: {"title": "<catchy short English title>", "content": "<3-4 paragraphs separated by \\n\\n>"}',
+    "Rules:",
+    "1. Use every target word naturally in clear context so the reader understands it from the sentence.",
+    "2. Do NOT use markdown bolding (**word**) or bullet points inside content; write clean natural prose.",
+    "3. Output ONLY the raw JSON object and nothing else.",
+  ].join("\n");
+
+  const userPrompt = `Target words to include: ${words.join(", ")}`;
+  const models = ["@cf/meta/llama-3.3-70b-instruct-fp8-fast", PRIMARY_AI_MODEL];
+
+  let lastErr = "Hikâye üretilemedi.";
+  for (const model of models) {
+    try {
+      const aiRes = await env.AI.run(model, {
+        messages: [
+          { role: "system", content: systemPrompt },
+          { role: "user", content: userPrompt },
+        ],
+        temperature: 0.65,
+        max_tokens: 900,
+      });
+      const text = extractModelText(aiRes);
+      const cleaned = String(text || "").replace(/```json\s*/gi, "").replace(/```/g, "").trim();
+      const sIdx = cleaned.indexOf("{");
+      const eIdx = cleaned.lastIndexOf("}");
+      if (sIdx === -1 || eIdx <= sIdx) continue;
+      const parsed = JSON.parse(cleaned.slice(sIdx, eIdx + 1));
+      const title = String(parsed?.title || "").trim();
+      const content = String(parsed?.content || "").replace(/\\n/g, "\n").trim();
+      if (title && content.length >= 80) {
+        return jsonResponse({
+          ok: true,
+          title,
+          content,
+          level,
+          used_words: words,
+        });
+      }
+    } catch (e) {
+      lastErr = String(e?.message || e);
+    }
+  }
+
+  return jsonResponse({ ok: false, message: `Hikâye üretilemedi: ${lastErr}` }, 502);
+}
+
+async function handleExtractUrlArticle(request) {
+  let body = {};
+  try {
+    body = await request.json();
+  } catch (_) {}
+
+  const rawUrl = String(body?.url || "").trim();
+  let parsedUrl;
+  try {
+    parsedUrl = new URL(rawUrl.startsWith("http") ? rawUrl : `https://${rawUrl}`);
+    if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
+      throw new Error("invalid_protocol");
+    }
+  } catch (_) {
+    return jsonResponse({ ok: false, message: "Geçerli bir web adresi (https://...) girin." }, 400);
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 12000);
+  let html = "";
+  try {
+    const res = await fetch(parsedUrl.toString(), {
+      method: "GET",
+      signal: controller.signal,
+      redirect: "follow",
+      headers: {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+      },
+    });
+    if (!res.ok) {
+      return jsonResponse({ ok: false, message: `Sayfa açılamadı (HTTP ${res.status}).` }, 502);
+    }
+    html = await res.text();
+  } catch (err) {
+    return jsonResponse({ ok: false, message: `Bağlantı hatası: ${String(err?.message || err)}` }, 502);
+  } finally {
+    clearTimeout(timer);
+  }
+
+  const decodeEntities = (str) =>
+    String(str || "")
+      .replace(/&#(\d+);/g, (_, n) => String.fromCharCode(Number(n)))
+      .replace(/&#x([0-9a-fA-F]+);/g, (_, h) => String.fromCharCode(parseInt(h, 16)))
+      .replace(/&nbsp;/gi, " ")
+      .replace(/&amp;/gi, "&")
+      .replace(/&quot;/gi, '"')
+      .replace(/&apos;|&#39;|&rsquo;|&lsquo;/gi, "'")
+      .replace(/&ldquo;|&rdquo;/gi, '"')
+      .replace(/&mdash;/gi, "—")
+      .replace(/&ndash;/gi, "–")
+      .replace(/&hellip;/gi, "...")
+      .replace(/&lt;/gi, "<")
+      .replace(/&gt;/gi, ">");
+
+  // Başlık çıkar (og:title -> h1 -> title)
+  let title = "";
+  const ogMatch = html.match(/<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)["']/i)
+    || html.match(/<meta[^>]+content=["']([^"']+)["'][^>]+property=["']og:title["']/i);
+  if (ogMatch && ogMatch[1]) {
+    title = decodeEntities(ogMatch[1]).replace(/\s+/g, " ").trim();
+  }
+  if (!title) {
+    const tMatch = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+    if (tMatch && tMatch[1]) {
+      title = decodeEntities(tMatch[1]).replace(/\s+/g, " ").trim();
+    }
+  }
+
+  // Gereksiz blokları temizle
+  let cleaned = html
+    .replace(/<!--[\s\S]*?-->/g, " ")
+    .replace(/<(script|style|noscript|svg|iframe|form|nav|header|footer|aside|button|select|textarea)\b[^>]*>[\s\S]*?<\/\1>/gi, " ");
+
+  // <article> veya <main> bloğu varsa onu tercih et
+  const articleMatch = cleaned.match(/<article\b[^>]*>([\s\S]*?)<\/article>/i);
+  const mainMatch = cleaned.match(/<main\b[^>]*>([\s\S]*?)<\/main>/i);
+  const focusHtml = (articleMatch && articleMatch[1].length > 350)
+    ? articleMatch[1]
+    : ((mainMatch && mainMatch[1].length > 350) ? mainMatch[1] : cleaned);
+
+  const paragraphs = [];
+  const pRegex = /<(p|h2|h3|blockquote)\b[^>]*>([\s\S]*?)<\/\1>/gi;
+  let m;
+  const seen = new Set();
+  while ((m = pRegex.exec(focusHtml)) !== null) {
+    const text = decodeEntities(m[2].replace(/<[^>]+>/g, " "))
+      .replace(/\s+/g, " ")
+      .trim();
+    if (text.length < 32) continue;
+    if (/^(cookie|accept all|sign in|subscribe|log in|privacy policy|terms of|all rights reserved)/i.test(text)) {
+      continue;
+    }
+    const key = text.slice(0, 60).toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    paragraphs.push(text);
+    if (paragraphs.length >= 60) break;
+  }
+
+  if (paragraphs.length === 0) {
+    return jsonResponse(
+      { ok: false, message: "Bu sayfadan okunabilir makale metni çıkarılamadı. Metni kopyalayıp yapıştırabilirsiniz." },
+      422
+    );
+  }
+
+  const content = paragraphs.join("\n\n");
+  const wordCount = content.split(/\s+/).filter(Boolean).length;
+
+  return jsonResponse({
+    ok: true,
+    title: title || parsedUrl.hostname.replace(/^www\./, ""),
+    content,
+    source_url: parsedUrl.toString(),
+    word_count: wordCount,
+  });
 }
 
 async function safeReadJson(request) {

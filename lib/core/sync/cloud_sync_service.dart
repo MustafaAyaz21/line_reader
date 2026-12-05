@@ -5,9 +5,11 @@ import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 
 import '../../features/articles/controllers/article_reading_progress_controller.dart';
+import '../../features/articles/controllers/personal_articles_controller.dart';
 import '../../features/articles/models/article_reading_progress.dart';
 import '../../features/auth/controllers/auth_controller.dart';
 import '../../features/words/data/word_repository.dart';
+import '../../features/words/learning/controllers/srs_review_controller.dart';
 import '../../features/words/models/word_list.dart';
 import '../config/api_config.dart';
 import '../database/app_database.dart';
@@ -412,6 +414,16 @@ class CloudSyncService {
             }
           }
         }
+        if (prefs.containsKey('personal_articles') ||
+            prefs.containsKey('deleted_personal_articles')) {
+          await PersonalArticlesController.shared.mergeFromRemote(
+            remoteArticlesRaw: prefs['personal_articles'],
+            remoteDeletedRaw: prefs['deleted_personal_articles'],
+          );
+        }
+        if (prefs.containsKey('srs_states')) {
+          await SrsReviewController.shared.mergeFromRemote(prefs['srs_states']);
+        }
       }
 
       // B) Okuma ilerlemesini senkronize et
@@ -620,11 +632,21 @@ class CloudSyncService {
         await _settingsRepository.getString('app_theme_updated_at');
     final deletedWords = await _loadTombstones(_deletedWordsKey);
     final deletedLists = await _loadTombstones(_deletedListsKey);
+    await PersonalArticlesController.shared.load();
+    await SrsReviewController.shared.load();
+    final personalArticles = PersonalArticlesController.shared.toSyncJson();
+    final deletedPersonalArticles =
+        PersonalArticlesController.shared.deletedTombstones;
+    final srsStates = SrsReviewController.shared.toSyncJson();
     final prefsMap = <String, dynamic>{
       'theme': AppThemeController.shared.preset.storageKey,
       if (themeUpdatedAt != null) 'theme_updated_at': themeUpdatedAt,
       if (deletedWords.isNotEmpty) 'deleted_words': deletedWords,
       if (deletedLists.isNotEmpty) 'deleted_lists': deletedLists,
+      if (personalArticles.isNotEmpty) 'personal_articles': personalArticles,
+      if (deletedPersonalArticles.isNotEmpty)
+        'deleted_personal_articles': deletedPersonalArticles,
+      if (srsStates.isNotEmpty) 'srs_states': srsStates,
     };
 
     return <String, dynamic>{
