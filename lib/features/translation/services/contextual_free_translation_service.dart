@@ -229,6 +229,35 @@ class ContextualFreeTranslationService implements WordTranslationService {
     }
 
     if (response == null) {
+      // Tüm Worker köprüleri ulaşılamazsa doğrudan CORS destekli ücretsiz MyMemory yedeğine düş
+      try {
+        final mmUri = Uri.parse(ApiConfig.myMemoryBaseUrl).replace(
+          queryParameters: <String, String>{
+            'q': query.length > 450 ? query.substring(0, 450) : query,
+            'langpair': 'en|tr',
+          },
+        );
+        final mmRes = await _httpClient.get(mmUri).timeout(const Duration(seconds: 6));
+        if (mmRes.statusCode >= 200 && mmRes.statusCode < 300) {
+          final mmDecoded = jsonDecode(mmRes.body);
+          if (mmDecoded is Map) {
+            final rd = mmDecoded['responseData'];
+            final translated = (rd is Map ? rd['translatedText'] : null)?.toString().trim() ?? '';
+            if (translated.isNotEmpty &&
+                translated.toLowerCase() != query.toLowerCase() &&
+                !translated.toUpperCase().contains('MYMEMORY WARNING')) {
+              return <Object?>[
+                <Object?>[
+                  <Object?>[translated, query, null, null, 10],
+                ],
+                null,
+                'en',
+              ];
+            }
+          }
+        }
+      } catch (_) {}
+
       if (lastError is TranslationException) {
         throw lastError;
       }

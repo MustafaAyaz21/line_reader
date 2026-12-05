@@ -58,11 +58,13 @@ abstract final class ApiConfig {
     return 'https://translate.googleapis.com/translate_a/single';
   }
 
-  /// Web ortamında CORS engeli aşımı için kullanılacak alternatif uç noktalar
+  /// Web ortamında CORS ve ISP engel aşımı için kullanılacak alternatif uç noktalar
   static List<String> get contextualTranslateBaseUrls {
     if (kIsWeb) {
       return const <String>[
+        'https://getlinereader.com/linereader/api/dict',
         'https://linereader-ai.xreasayaz21.workers.dev/dict',
+        'https://linereaderr.netlify.app/api/dict',
         'https://line-reader.pages.dev/api/dict',
       ];
     }

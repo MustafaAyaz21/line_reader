@@ -65,9 +65,19 @@ class PronunciationAudioService {
 
   static List<String> _defaultCloudflareTtsEndpoints() {
     final endpoints = <String>[];
+    if (kIsWeb) {
+      endpoints.add('https://getlinereader.com/linereader/api/tts');
+    }
     final primary = ApiConfig.browserAiTranslateEndpoint.trim();
     if (primary.startsWith('http')) {
       endpoints.add('${primary.replaceAll(RegExp(r'/+$'), '')}/tts');
+    }
+    final secondary = ApiConfig.browserAiSecondaryFallbackEndpoint.trim();
+    if (secondary.startsWith('http')) {
+      final normalized = '${secondary.replaceAll(RegExp(r'/+$'), '')}/tts';
+      if (!endpoints.contains(normalized)) {
+        endpoints.add(normalized);
+      }
     }
     final fallback = ApiConfig.browserAiFallbackEndpoint.trim();
     if (fallback.startsWith('http')) {
